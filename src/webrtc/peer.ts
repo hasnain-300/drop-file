@@ -666,6 +666,11 @@ export class PeerConnection {
   public async createManualOffer() {
     this.isManualMode = true;
     try {
+      if (this.isClosing || !this.pc || this.pc.signalingState === 'closed') return;
+      if (this.pc.signalingState !== 'stable') {
+        console.warn(`[WebRTC] Cannot create manual offer while signalingState is '${this.pc.signalingState}'`);
+        return;
+      }
       const offer = await this.pc.createOffer({ iceRestart: true });
       await this.pc.setLocalDescription(offer);
       
@@ -703,6 +708,11 @@ export class PeerConnection {
 
   private async createOffer(iceRestart = false) {
     try {
+      if (this.isClosing || !this.pc || this.pc.signalingState === 'closed') return;
+      if (this.pc.signalingState !== 'stable') {
+        console.warn(`[WebRTC] Cannot create offer while signalingState is '${this.pc.signalingState}'`);
+        return;
+      }
       const offer = await this.pc.createOffer({ iceRestart });
       await this.pc.setLocalDescription(offer);
       this.sendSignal({ sdp: this.pc.localDescription });
@@ -712,10 +722,44 @@ export class PeerConnection {
   }
 
   private async handleSignal(signal: any) {
+    if (!signal) return;
+    if (this.isClosing || !this.pc || this.pc.signalingState === 'closed') return;
+
     try {
       if (signal.sdp) {
+        const sdpType = signal.sdp.type;
+
+        // 1. Guard against unexpected state for Answer / Pranswer:
+        // Remote answer can only be applied when expecting an answer ('have-local-offer' or 'have-remote-pranswer')
+        if (sdpType === "answer" || sdpType === "pranswer") {
+          if (this.pc.signalingState !== "have-local-offer" && this.pc.signalingState !== "have-remote-pranswer") {
+            console.warn(
+              `[WebRTC] Received '${sdpType}' while signalingState is '${this.pc.signalingState}'. Ignoring duplicate or late answer.`
+            );
+            return;
+          }
+        }
+
+        // 2. Guard against unexpected state for Offer (glare / collision handling):
+        if (sdpType === "offer") {
+          if (this.pc.signalingState !== "stable") {
+            if (!this.isInitiator) {
+              console.log("[WebRTC] Offer collision detected (glare). Rolling back local offer as responder.");
+              try {
+                await this.pc.setLocalDescription({ type: "rollback" });
+              } catch (rollbackErr) {
+                console.warn("[WebRTC] Rollback error:", rollbackErr);
+              }
+            } else {
+              console.warn("[WebRTC] Offer collision detected (glare). Ignoring colliding remote offer as initiator.");
+              return;
+            }
+          }
+        }
+
         await this.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-        if (signal.sdp.type === "offer") {
+
+        if (sdpType === "offer" && this.pc.signalingState === "have-remote-offer") {
           const answer = await this.pc.createAnswer();
           await this.pc.setLocalDescription(answer);
           
@@ -736,15 +780,16 @@ export class PeerConnection {
         // Process queued candidates one by one safely
         while (this.iceCandidateQueue.length > 0) {
           const candidate = this.iceCandidateQueue.shift();
-          if (candidate) {
+          if (candidate && !this.isClosing) {
             try {
               await this.pc.addIceCandidate(candidate);
             } catch (e) {
-              console.warn("Could not add queued candidate", e);
+              console.warn("[WebRTC] Could not add queued candidate", e);
             }
           }
         }
       } else if (signal.candidate) {
+        if (this.isClosing) return;
         // Only add non-empty candidates
         if (signal.candidate.candidate) {
           const candidate = new RTCIceCandidate(signal.candidate);
@@ -752,7 +797,7 @@ export class PeerConnection {
             try {
               await this.pc.addIceCandidate(candidate);
             } catch (e) {
-              console.warn("Could not add ICE candidate", e);
+              console.warn("[WebRTC] Could not add ICE candidate", e);
             }
           } else {
             this.iceCandidateQueue.push(candidate);

@@ -6,8 +6,9 @@ import { FileReceiver } from '../webrtc/fileReceiver';
 import { FileQueue, FileQueueItem } from '../components/FileQueue';
 import { SignalStrengthIndicator } from '../components/SignalStrengthIndicator';
 import { PeerBatteryIndicator, LowBatteryAlertBanner } from '../components/PeerBatteryIndicator';
+import { SameDeviceAlertModal } from '../components/SameDeviceAlertModal';
 import { subscribeLocalBattery, PeerBatteryState } from '../lib/battery';
-import { Download, AlertCircle, RefreshCw, KeyRound, Lock, QrCode, Scan, ArrowLeft, File, CheckCircle, Wifi, WifiOff, ShieldCheck, Clock, Radio } from 'lucide-react';
+import { Download, AlertCircle, RefreshCw, KeyRound, Lock, QrCode, Scan, ArrowLeft, File, CheckCircle, Wifi, WifiOff, ShieldCheck, Clock, Radio, AlertTriangle } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { QRCodeSVG } from 'qrcode.react';
 import { Html5QrcodeScanner } from 'html5-qrcode';
@@ -24,12 +25,23 @@ export function Receive() {
   const location = useLocation();
   const [encryptionKey, setEncryptionKey] = useState<string>(location.hash.replace('#', ''));
   const navigate = useNavigate();
-  const { isHotspotActive, hotspotRoomId, hotspotKey, detectedSignal, registerReceiverHotspot, setPeerConnectedStatus, stopHotspot } = useHotspot();
+  const { 
+    isHotspotActive, 
+    hotspotRoomId, 
+    hotspotKey, 
+    detectedSignal, 
+    registerReceiverHotspot, 
+    setPeerConnectedStatus, 
+    stopHotspot,
+    isSameDeviceSignal 
+  } = useHotspot();
   
   const [peerConnected, setPeerConnected] = useState(false);
   const [files, setFiles] = useState<FileQueueItem[]>([]);
   const [status, setStatus] = useState<'scanning' | 'connecting' | 'connected' | 'error'>('connecting');
   const [connectionDetail, setConnectionDetail] = useState<string>('Establishing secure WebRTC connection');
+  const [showSameDeviceAlert, setShowSameDeviceAlert] = useState(false);
+  const [blockedRoomId, setBlockedRoomId] = useState('');
   const [isManualMode, setIsManualMode] = useState(false);
   const userToggledMode = useRef(false);
   const [offlineRoomInput, setOfflineRoomInput] = useState('');
@@ -291,6 +303,20 @@ export function Receive() {
   useEffect(() => {
     if (!roomId) {
       setStatus('scanning');
+      return;
+    }
+
+    // Check if user is attempting to connect to their own sender signal on the same device
+    if (isSameDeviceSignal(roomId)) {
+      setBlockedRoomId(roomId);
+      setShowSameDeviceAlert(true);
+      setStatus('error');
+      setConnectionDetail('Cannot connect on the same device');
+      toast.error('Cannot connect on the same device! Please connect from a different device.', {
+        id: 'same-device-alert',
+        duration: 5000,
+        icon: '⚠️'
+      });
       return;
     }
 
@@ -714,6 +740,35 @@ export function Receive() {
                           {/* Modern Hotspot / Offline Signal Direct Receiver Card */}
                           {(() => {
                             const activeSignal = detectedSignal || (hotspotRoomId ? { roomId: hotspotRoomId, ssid: `FastShare-Direct-${hotspotRoomId}` } : null);
+                            const currentTarget = activeSignal?.roomId || offlineRoomInput.trim();
+                            const isOwnSignal = currentTarget ? isSameDeviceSignal(currentTarget) : false;
+
+                            const handleConnectOfflineSignal = () => {
+                              if (!manualKey.trim()) {
+                                toast.error('Secret Key is required! Please enter the Secret Key from the sender.');
+                                return;
+                              }
+                              const target = activeSignal?.roomId || offlineRoomInput.trim();
+                              if (!target) {
+                                toast.error('No sender signal found. Please ensure you joined the sender hotspot or enter room code.');
+                                return;
+                              }
+
+                              // Alert and block if trying to connect on the same device where signal is active
+                              if (isSameDeviceSignal(target)) {
+                                setBlockedRoomId(target);
+                                setShowSameDeviceAlert(true);
+                                toast.error('Cannot connect on the same device! Please connect from a different device.', {
+                                  id: 'same-device-alert',
+                                  duration: 5000,
+                                  icon: '⚠️',
+                                });
+                                return;
+                              }
+
+                              navigate(`/receive/${target}#${manualKey.trim()}`);
+                            };
+
                             return (
                               <div className="p-4 sm:p-6 bg-gradient-to-br from-blue-950/50 via-slate-900/80 to-indigo-950/50 rounded-3xl border-2 border-blue-500/40 shadow-2xl shadow-blue-950/50 space-y-4">
                                 <div className="flex items-center space-x-3 min-w-0">
@@ -737,6 +792,18 @@ export function Receive() {
                                     </p>
                                   </div>
                                 </div>
+
+                                {isOwnSignal && (
+                                  <div className="p-3.5 bg-amber-500/15 border border-amber-500/40 rounded-2xl text-amber-200 text-xs flex items-start space-x-2.5 text-left">
+                                    <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+                                    <div className="space-y-0.5">
+                                      <p className="font-bold text-amber-300">This is this device's own signal (Same Device)</p>
+                                      <p className="text-[11px] text-gray-300 leading-relaxed">
+                                        Hotspot signal was activated from this device. You cannot connect to yourself—please use a different device to receive files.
+                                      </p>
+                                    </div>
+                                  </div>
+                                )}
 
                                 {activeSignal ? (
                                   <div className="p-3.5 bg-blue-950/60 rounded-xl border border-blue-500/30 text-xs text-blue-200 space-y-1.5">
@@ -766,20 +833,10 @@ export function Receive() {
                                 )}
 
                                 <motion.button
+                                  id="connect-offline-signal-btn"
                                   whileHover={manualKey.trim() ? { scale: 1.01 } : {}}
                                   whileTap={manualKey.trim() ? { scale: 0.98 } : {}}
-                                  onClick={() => {
-                                    if (!manualKey.trim()) {
-                                      toast.error('Secret Key is required! Please enter the Secret Key from the sender.');
-                                      return;
-                                    }
-                                    const target = activeSignal?.roomId || offlineRoomInput.trim();
-                                    if (!target) {
-                                      toast.error('No sender signal found. Please ensure you joined the sender hotspot or enter room code.');
-                                      return;
-                                    }
-                                    navigate(`/receive/${target}#${manualKey.trim()}`);
-                                  }}
+                                  onClick={handleConnectOfflineSignal}
                                   disabled={!manualKey.trim()}
                                   className={`w-full py-4 text-white rounded-2xl text-sm font-black transition-all flex items-center justify-center space-x-2 ${
                                     manualKey.trim()
@@ -944,6 +1001,14 @@ export function Receive() {
           </div>
         </div>
       </div>
+
+      {/* Alert modal when user tries to connect on the same device in offline mode */}
+      <SameDeviceAlertModal
+        isOpen={showSameDeviceAlert}
+        onClose={() => setShowSameDeviceAlert(false)}
+        roomId={blockedRoomId || detectedSignal?.roomId || hotspotRoomId}
+        onStopSignal={stopHotspot}
+      />
     </motion.div>
   );
 }

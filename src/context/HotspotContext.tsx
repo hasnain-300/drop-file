@@ -1,6 +1,20 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import toast from 'react-hot-toast';
 
+export function getDeviceId(): string {
+  if (typeof window === 'undefined') return 'server_dev_id';
+  try {
+    let id = localStorage.getItem('fs_device_id');
+    if (!id) {
+      id = 'dev_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now().toString(36);
+      localStorage.setItem('fs_device_id', id);
+    }
+    return id;
+  } catch {
+    return 'temp_dev_' + Math.random().toString(36).substring(2, 8);
+  }
+}
+
 interface HotspotContextType {
   isHotspotActive: boolean;
   hotspotRoomId: string;
@@ -9,11 +23,13 @@ interface HotspotContextType {
   hotspotSsid: string;
   directUrl: string;
   isPeerConnected: boolean;
-  detectedSignal: { roomId: string; ssid: string } | null;
+  detectedSignal: { roomId: string; ssid: string; senderDeviceId?: string } | null;
   startHotspot: (roomId: string, secretKey: string) => void;
   stopHotspot: () => void;
   setPeerConnectedStatus: (connected: boolean) => void;
   registerReceiverHotspot: (roomId: string, secretKey?: string) => void;
+  isSameDeviceSignal: (roomId?: string) => boolean;
+  myDeviceId: string;
 }
 
 const HotspotContext = createContext<HotspotContextType>({
@@ -29,6 +45,8 @@ const HotspotContext = createContext<HotspotContextType>({
   stopHotspot: () => {},
   setPeerConnectedStatus: () => {},
   registerReceiverHotspot: () => {},
+  isSameDeviceSignal: () => false,
+  myDeviceId: '',
 });
 
 export function HotspotProvider({ children }: { children: ReactNode }) {
@@ -39,7 +57,7 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
   const [hotspotSsid, setHotspotSsid] = useState('');
   const [directUrl, setDirectUrl] = useState('');
   const [isPeerConnected, setIsPeerConnected] = useState(false);
-  const [detectedSignal, setDetectedSignal] = useState<{ roomId: string; ssid: string } | null>(null);
+  const [detectedSignal, setDetectedSignal] = useState<{ roomId: string; ssid: string; senderDeviceId?: string } | null>(null);
 
   // Restore hotspot session from sessionStorage and localStorage on load
   useEffect(() => {
@@ -74,7 +92,11 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
           const data = await res.json();
           if (!isMounted) return;
           if (data.active && data.signal) {
-            setDetectedSignal({ roomId: data.signal.roomId, ssid: data.signal.ssid });
+            setDetectedSignal({ 
+              roomId: data.signal.roomId, 
+              ssid: data.signal.ssid,
+              senderDeviceId: data.signal.senderDeviceId 
+            });
           } else {
             setDetectedSignal(null);
           }
@@ -96,6 +118,7 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
     const origin = window.location.origin;
     const url = `${origin}/receive?hotspot=1&room=${roomId}&key=${encodeURIComponent(secretKey)}`;
     const ssid = `FastShare-Direct-${roomId}`;
+    const deviceId = getDeviceId();
 
     setIsHotspotActive(true);
     setHotspotRoomId(roomId);
@@ -104,15 +127,18 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
     setHotspotSsid(ssid);
     setDirectUrl(url);
 
-    // Broadcast signal to local network server
+    // Broadcast signal to local network server with senderDeviceId
     fetch('/api/hotspot/broadcast', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ roomId, ssid }),
+      body: JSON.stringify({ roomId, ssid, senderDeviceId: deviceId }),
     }).catch(() => {});
 
     try {
       localStorage.setItem('fs_hotspot_key', secretKey);
+      localStorage.setItem('fs_hotspot_sender_room', roomId);
+      localStorage.setItem('fs_hotspot_sender_active', 'true');
+      localStorage.setItem('fs_hotspot_sender_device_id', deviceId);
       sessionStorage.setItem(
         'fs_hotspot_session',
         JSON.stringify({
@@ -122,6 +148,7 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
           role: 'sender',
           ssid,
           url,
+          senderDeviceId: deviceId,
         })
       );
     } catch {}
@@ -171,6 +198,9 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
     try {
       sessionStorage.removeItem('fs_hotspot_session');
       localStorage.removeItem('fs_hotspot_key');
+      localStorage.removeItem('fs_hotspot_sender_room');
+      localStorage.removeItem('fs_hotspot_sender_active');
+      localStorage.removeItem('fs_hotspot_sender_device_id');
     } catch {}
 
     toast('Hotspot Network turned off', {
@@ -181,6 +211,46 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
   const setPeerConnectedStatus = useCallback((connected: boolean) => {
     setIsPeerConnected(connected);
   }, []);
+
+  const isSameDeviceSignal = useCallback(
+    (targetRoom?: string): boolean => {
+      const roomToCheck = (targetRoom || detectedSignal?.roomId || hotspotRoomId || '').trim();
+      if (!roomToCheck) return false;
+
+      // 1. In-memory context check: If this device activated hotspot as sender for this room
+      if (isHotspotActive && hotspotRole === 'sender' && hotspotRoomId === roomToCheck) {
+        return true;
+      }
+
+      // 2. LocalStorage check (shared across tabs/windows on this device)
+      try {
+        const storedSenderRoom = localStorage.getItem('fs_hotspot_sender_room');
+        const isSenderActive = localStorage.getItem('fs_hotspot_sender_active') === 'true';
+        if (isSenderActive && storedSenderRoom && storedSenderRoom === roomToCheck) {
+          return true;
+        }
+
+        const sessionData = sessionStorage.getItem('fs_hotspot_session');
+        if (sessionData) {
+          const parsed = JSON.parse(sessionData);
+          if (parsed.active && parsed.role === 'sender' && parsed.roomId === roomToCheck) {
+            return true;
+          }
+        }
+      } catch {}
+
+      // 3. Sender device ID check from network broadcast signal
+      const myId = getDeviceId();
+      if (detectedSignal && detectedSignal.roomId === roomToCheck) {
+        if (detectedSignal.senderDeviceId && detectedSignal.senderDeviceId === myId) {
+          return true;
+        }
+      }
+
+      return false;
+    },
+    [isHotspotActive, hotspotRole, hotspotRoomId, detectedSignal]
+  );
 
   return (
     <HotspotContext.Provider
@@ -197,6 +267,8 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
         stopHotspot,
         setPeerConnectedStatus,
         registerReceiverHotspot,
+        isSameDeviceSignal,
+        myDeviceId: getDeviceId(),
       }}
     >
       {children}

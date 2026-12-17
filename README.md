@@ -1,10 +1,13 @@
 
 ## Run Locally
 
-**Prerequisites:**  Node.js
-
+**Prerequisites:** [Bun](https://bun.sh) (v1.0+)
 
 1. Install dependencies:
-   `npm install`
+   `bun install`
 2. Run the app:
-   `npm run dev`
+   `bun run dev`
+3. Build for production:
+   `bun run build`
+4. Start production server:
+   `bun run start`

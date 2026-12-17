@@ -4,12 +4,12 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "build": "vite build",
-    "start": "tsx server.ts",
-    "preview": "vite preview",
+    "dev": "bun run server.ts",
+    "build": "bun --bun ./node_modules/.bin/vite build",
+    "start": "bun run server.ts",
+    "preview": "bun --bun ./node_modules/.bin/vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "bun --bun ./node_modules/.bin/tsc --noEmit"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",

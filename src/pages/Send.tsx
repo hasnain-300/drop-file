@@ -854,10 +854,9 @@ export function Send() {
                                       toast.error('No Secret Key available to copy');
                                     }
                                   }}
-                                  className="px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-all active:scale-95 shadow-md shadow-blue-600/30 flex-shrink-0 cursor-pointer"
+                                  className="px-3 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-all active:scale-95 shadow-md shadow-blue-600/30 flex-shrink-0 cursor-pointer"
                                 >
                                   <Copy className="w-3.5 h-3.5" />
-                                  <span>Copy Key</span>
                                 </button>
                               </div>
                             </div>

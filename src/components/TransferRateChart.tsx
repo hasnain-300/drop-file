@@ -221,8 +221,38 @@ export const TransferRateChart: React.FC<TransferRateChartProps> = ({ compact = 
       .attr('width', width)
       .attr('height', height)
       .attr('fill', 'transparent')
-      .on('mousemove touchmove', function (event) {
-        const [mx] = d3.pointer(event, this);
+      .style('touch-action', 'pan-y')
+      .on('mousemove touchmove pointermove', function (event: any) {
+        if (!samples.length || !svgRef.current) {
+          setHoveredSample(null);
+          setHoverPos(null);
+          return;
+        }
+
+        const pointSource =
+          event?.touches && event.touches.length > 0
+            ? event.touches[0]
+            : event?.changedTouches && event.changedTouches.length > 0
+            ? event.changedTouches[0]
+            : event;
+
+        const clientX = pointSource?.clientX;
+        const clientY = pointSource?.clientY;
+        if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+          return;
+        }
+
+        const svgRect = svgRef.current.getBoundingClientRect();
+        if (!svgRect.width || !svgRect.height || !Number.isFinite(svgRect.width)) {
+          return;
+        }
+
+        const scaleX = width / svgRect.width;
+        const mx = (clientX - svgRect.left) * scaleX;
+        if (!Number.isFinite(mx)) {
+          return;
+        }
+
         const relX = mx - margin.left;
         if (relX < 0 || relX > innerWidth) {
           setHoveredSample(null);
@@ -232,15 +262,17 @@ export const TransferRateChart: React.FC<TransferRateChartProps> = ({ compact = 
 
         const dateAtPointer = xScale.invert(relX);
         const index = bisectTime(samples, dateAtPointer);
-        const sample = samples[index];
+        const sample = samples[Math.min(Math.max(0, index), samples.length - 1)];
         if (sample) {
-          setHoveredSample(sample);
           const sampleX = xScale(new Date(sample.timestamp)) + margin.left;
           const sampleY = yScale(sample.rateBps) + margin.top;
-          setHoverPos({ x: sampleX, y: sampleY });
+          if (Number.isFinite(sampleX) && Number.isFinite(sampleY)) {
+            setHoveredSample(sample);
+            setHoverPos({ x: sampleX, y: sampleY });
+          }
         }
       })
-      .on('mouseleave touchend', () => {
+      .on('mouseleave touchend touchcancel pointerleave', () => {
         setHoveredSample(null);
         setHoverPos(null);
       });

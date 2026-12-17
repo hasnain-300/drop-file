@@ -162,6 +162,7 @@ async function startServer() {
     roomId: string;
     ssid: string;
     timestamp: number;
+    senderDeviceId?: string;
   }
   let activeHotspotSignal: HotspotSignal | null = null;
 
@@ -179,7 +180,7 @@ async function startServer() {
   });
 
   app.post("/api/hotspot/broadcast", (req, res) => {
-    const { roomId, ssid } = req.body || {};
+    const { roomId, ssid, senderDeviceId } = req.body || {};
     const cleanRoomId = typeof roomId === "string" ? roomId.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
     if (!cleanRoomId) {
       return res.status(400).json({ error: "Valid roomId is required (alphanumeric, max 32 chars)" });
@@ -189,10 +190,15 @@ async function startServer() {
       ? ssid.trim().replace(/[^\w\s-]/gi, "").slice(0, 48)
       : `FastShare-Direct-${cleanRoomId}`;
 
+    const cleanSenderDeviceId = typeof senderDeviceId === "string" 
+      ? senderDeviceId.trim().slice(0, 64) 
+      : undefined;
+
     activeHotspotSignal = {
       roomId: cleanRoomId,
       ssid: cleanSsid,
       timestamp: Date.now(),
+      senderDeviceId: cleanSenderDeviceId,
     };
     
     // Notify all connected clients via WebSocket

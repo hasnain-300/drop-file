@@ -52,12 +52,12 @@ export function HotspotFloatingIndicator() {
           >
             <div className="flex items-center space-x-1.5">
               <span className="text-[11px] font-black uppercase tracking-wider text-blue-400">
-                Hotspot Signal Active
+                Signal Active
               </span>
-              <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
+              <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-pulse" />
             </div>
             <span className="text-xs font-mono font-bold text-gray-200 truncate">
-              Room #{hotspotRoomId} {isPeerConnected ? '• Connected' : '• Ready to connect'}
+              {isPeerConnected ? 'Connected' : 'Ready to connect'}
             </span>
           </button>
 
