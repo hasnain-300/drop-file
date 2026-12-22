@@ -25,7 +25,7 @@ export function InstallNavbarBanner() {
               <Zap className="w-4 h-4 fill-current" />
             </span>
             <p className="font-medium text-gray-200 truncate">
-              <span className="font-bold text-white">Offline Transfer Mode:</span> Install Fast Share on this device to share files without internet.
+              Fast Share to share without internet.
             </p>
           </div>
 

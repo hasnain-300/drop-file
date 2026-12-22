@@ -7,7 +7,14 @@ import path from "path";
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
-  const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+  // Support both CLI flag (--port <number>) and environment variable (PORT)
+  let PORT = 3000;
+  const portArgIndex = process.argv.indexOf("--port");
+  if (portArgIndex !== -1 && process.argv[portArgIndex + 1]) {
+    PORT = parseInt(process.argv[portArgIndex + 1], 10);
+  } else if (process.env.PORT) {
+    PORT = parseInt(process.env.PORT, 10);
+  }
 
   // Enable reverse-proxy trust for accurate client IP resolution on Render, Railway, Fly.io, Cloud Run
   app.set("trust proxy", 1);
@@ -15,18 +22,14 @@ async function startServer() {
   // Security Hardening: Disable x-powered-by banner
   app.disable("x-powered-by");
 
-  // Security Hardening: Production HTTP Security Headers & CSP
+  // Standard Security Headers:
+  // Note: We deliberately do NOT set "X-Frame-Options: SAMEORIGIN" or restrictive "frame-ancestors"
+  // so the application can render seamlessly inside the AI Studio preview iframe as well as stand-alone.
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("X-XSS-Protection", "1; mode=block");
-    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     res.setHeader("Permissions-Policy", "camera=(self), microphone=(), geolocation=()");
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: https: stun: turn:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self';"
-    );
     next();
   });
 
