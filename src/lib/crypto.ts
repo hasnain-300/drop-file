@@ -50,6 +50,31 @@ export async function deriveKeyFromPin(pin: string): Promise<string> {
 }
 
 /**
+ * Ensures any user-provided secret key or PIN produces a valid 256-bit base64url AES-GCM key.
+ * - If the input is already a valid 32-byte (256-bit) base64url key (43 chars), returns it as-is.
+ * - Otherwise derives a deterministic 256-bit key via PBKDF2 so both sender and receiver match.
+ */
+export async function normalizeEncryptionKey(rawKey?: string): Promise<string | undefined> {
+  if (!rawKey) return undefined;
+  const trimmed = rawKey.trim();
+  if (!trimmed) return undefined;
+
+  // Check if already a 32-byte base64url key (produced by generateEncryptionKey / deriveKeyFromPin)
+  if (/^[A-Za-z0-9\-_]{43}$/.test(trimmed)) {
+    try {
+      const decoded = b64Decode(trimmed);
+      if (decoded.byteLength === 32) {
+        return trimmed;
+      }
+    } catch {
+      // Fall through to derive via PBKDF2
+    }
+  }
+
+  return deriveKeyFromPin(trimmed);
+}
+
+/**
  * Generates a random base64 string to be used as an encryption key.
  */
 export function generateEncryptionKey(): string {

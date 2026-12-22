@@ -15,7 +15,7 @@ import { toast } from 'react-hot-toast';
 import { QRCodeSVG } from 'qrcode.react';
 import { Html5QrcodeScanner } from 'html5-qrcode';
 
-import { generateEncryptionKey, decryptText, encryptText, deriveKeyFromPin } from '../lib/crypto';
+import { generateEncryptionKey, decryptText, encryptText, deriveKeyFromPin, normalizeEncryptionKey } from '../lib/crypto';
 import { addHistoryRecord, updateHistoryRecord } from '../lib/db';
 import { networkStatus } from '../lib/networkStatus';
 import { TransferRateChart } from '../components/TransferRateChart';
@@ -61,6 +61,39 @@ export function Send() {
   const peerRef = useRef<PeerConnection | null>(null);
   const sendersRef = useRef<Map<number, FileSender>>(new Map());
   const nextFileId = useRef(1);
+  const isHotspotActiveRef = useRef(isHotspotActive);
+  const manualKeyRef = useRef(manualKey);
+  const encryptionKeyRef = useRef(encryptionKey);
+  const derivedManualKeyRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    isHotspotActiveRef.current = isHotspotActive;
+  }, [isHotspotActive]);
+
+  useEffect(() => {
+    manualKeyRef.current = manualKey;
+    if (manualKey.trim()) {
+      normalizeEncryptionKey(manualKey.trim()).then((dk) => {
+        derivedManualKeyRef.current = dk;
+      }).catch(() => {});
+    } else {
+      derivedManualKeyRef.current = undefined;
+    }
+  }, [manualKey]);
+
+  useEffect(() => {
+    encryptionKeyRef.current = encryptionKey;
+  }, [encryptionKey]);
+
+  const getActiveKey = async (): Promise<string | undefined> => {
+    if (isHotspotActiveRef.current && manualKeyRef.current.trim()) {
+      if (derivedManualKeyRef.current) return derivedManualKeyRef.current;
+      const dk = await normalizeEncryptionKey(manualKeyRef.current.trim());
+      derivedManualKeyRef.current = dk;
+      return dk;
+    }
+    return encryptionKeyRef.current || undefined;
+  };
 
   // Subscribe to Web Battery API
   useEffect(() => {
@@ -110,8 +143,9 @@ export function Send() {
         });
       }
 
-      if (key) {
-        const encrypted = await encryptText(JSON.stringify(message), key);
+      const activeKey = await getActiveKey();
+      if (activeKey) {
+        const encrypted = await encryptText(JSON.stringify(message), activeKey);
         channel.send(JSON.stringify({ type: 'encrypted', payload: encrypted }));
       } else {
         channel.send(JSON.stringify(message));
@@ -140,9 +174,21 @@ export function Send() {
             return;
           }
 
-          if (data.type === 'encrypted' && key) {
-            const decrypted = await decryptText(data.payload, key);
-            data = JSON.parse(decrypted);
+          if (data.type === 'encrypted') {
+            const activeKey = await getActiveKey();
+            if (activeKey) {
+              try {
+                const decrypted = await decryptText(data.payload, activeKey);
+                data = JSON.parse(decrypted);
+              } catch (decryptErr) {
+                console.error("Decryption failed - key mismatch", decryptErr);
+                toast.error('Secret Key mismatch! Make sure both devices entered the exact same Secret Key.', {
+                  id: 'key-mismatch',
+                  duration: 5000
+                });
+                return;
+              }
+            }
           }
 
           if (data.type === 'battery-status' && data.payload) {
@@ -216,18 +262,41 @@ export function Send() {
   }, [hotspotKey, manualKey]);
 
   useEffect(() => {
+    let cancelled = false;
+
     const initRoom = async () => {
-      // If hotspot already has an active room, reuse that exact room so WebRTC peer listens on it
-      const activeId = (isHotspotActive && hotspotRoomId) ? hotspotRoomId : Math.floor(1000 + Math.random() * 8999).toString();
+      // Restore active hotspot room directly from storage if available so StrictMode/reloads reuse it cleanly
+      let storedHotspotRoom = '';
+      try {
+        const sessionRaw = sessionStorage.getItem('fs_hotspot_session');
+        if (sessionRaw) {
+          const parsed = JSON.parse(sessionRaw);
+          if (parsed.active && parsed.role === 'sender' && parsed.roomId) {
+            storedHotspotRoom = parsed.roomId;
+          }
+        }
+      } catch {}
+
+      const activeId = (isHotspotActive && hotspotRoomId)
+        ? hotspotRoomId
+        : (storedHotspotRoom || Math.floor(1000 + Math.random() * 8999).toString());
+
       const newKey = await deriveKeyFromPin(activeId);
+      if (cancelled) return;
+
       setRoomId(activeId);
       setEncryptionKey(newKey);
+      encryptionKeyRef.current = newKey;
 
       const peer = new PeerConnection(activeId, true);
       peerRef.current = peer;
 
       peer.onError = (msg) => {
         toast.error(msg);
+      };
+
+      peer.onStatusMessage = (msg) => {
+        setConnectionDetail(msg);
       };
 
       peer.onManualSignal = (signal) => {
@@ -248,27 +317,35 @@ export function Send() {
         setIsTransferringActive(transferring);
       };
 
-      peer.onConnectionStateChange = (state) => {
+      peer.onPeerLeft = () => {
+        setPeerConnected(false);
+        setSignalQuality(null);
+        setStatus('waiting');
+        setConnectionDetail('Receiver left. Waiting for receiver...');
+        toast('Receiver left the session', { icon: '👋' });
+      };
+
+      peer.onConnectionStateChange = async (state) => {
         console.log("Send Peer State:", state);
         networkStatus.reportPeerStatus(state as any);
         if (state === 'connecting') {
           setConnectionDetail('Exchanging signals with receiver...');
         } else if (state === 'connected') {
+          const activeKey = await getActiveKey();
           setPeerConnected(true);
           setStatus('connected');
           setSignalQuality(peer.getSignalQuality());
-          toast.success('Receiver connected!');
+          toast.success('Receiver connected!', { id: 'peer-connected' });
           
           // Setup message listener for the data channel
           if (peer.dataChannel) {
-            setupDataChannel(peer, peer.dataChannel as any, newKey);
+            setupDataChannel(peer, peer.dataChannel as any, activeKey);
           }
         } else if (state === 'disconnected') {
           setPeerConnected(false);
           setSignalQuality(null);
           setStatus('waiting');
-          setConnectionDetail('Connection unstable or disconnected, attempting to reconnect...');
-          toast.error('Receiver disconnected. File selection is disabled.');
+          setConnectionDetail('Waiting for receiver...');
         } else if (state === 'failed' || state === 'closed') {
           setPeerConnected(false);
           setSignalQuality(null);
@@ -278,8 +355,9 @@ export function Send() {
         }
       };
 
-      peer.onDataChannel = (channel) => {
-        setupDataChannel(peer, channel as any, newKey);
+      peer.onDataChannel = async (channel) => {
+        const activeKey = await getActiveKey();
+        setupDataChannel(peer, channel as any, activeKey);
       };
 
       peer.onDisconnect = (reason) => {
@@ -296,8 +374,10 @@ export function Send() {
     initRoom();
 
     return () => {
+      cancelled = true;
       if (peerRef.current) {
         peerRef.current.close();
+        peerRef.current = null;
       }
     };
   }, []);
@@ -503,7 +583,7 @@ export function Send() {
       timestamp: Date.now(),
     });
 
-    const activeKey = isManualMode ? (manualKey || undefined) : encryptionKey;
+    const activeKey = await getActiveKey();
     const sender = new FileSender(channel, fileToSend, fileId, activeKey);
     sendersRef.current.set(fileId, sender);
 
@@ -755,13 +835,16 @@ export function Send() {
                           <motion.button
                             whileHover={manualKey.trim() ? { scale: 1.01 } : {}}
                             whileTap={manualKey.trim() ? { scale: 0.98 } : {}}
-                            onClick={() => {
+                            onClick={async () => {
                               const keyToUse = manualKey.trim() || hotspotKey || (typeof window !== 'undefined' ? (sessionStorage.getItem('fs_hotspot_manual_key') || localStorage.getItem('fs_hotspot_key') || '') : '');
                               if (!keyToUse) {
                                 toast.error('Secret Key is required! Please enter a Secret Key above.');
                                 return;
                               }
                               setManualKey(keyToUse);
+                              manualKeyRef.current = keyToUse;
+                              isHotspotActiveRef.current = true;
+                              derivedManualKeyRef.current = await normalizeEncryptionKey(keyToUse);
                               try {
                                 sessionStorage.setItem('fs_hotspot_manual_key', keyToUse);
                                 localStorage.setItem('fs_hotspot_key', keyToUse);

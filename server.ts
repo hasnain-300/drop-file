@@ -60,9 +60,9 @@ async function startServer() {
     }
   }, 300000);
 
-  // Per-IP WebSocket connection throttle to prevent socket exhaustion attacks
+  // Per-IP WebSocket connection throttle (generous for shared Wi-Fi / phone hotspot NAT where multiple devices share 1 public IP)
   const ipConnections = new Map<string, number>();
-  const MAX_CONNECTIONS_PER_IP = 15;
+  const MAX_CONNECTIONS_PER_IP = 40;
 
   // WebSocket Server for Signaling with frame limits
   const wss = new WebSocketServer({ 
@@ -77,7 +77,9 @@ async function startServer() {
         return client.terminate();
       }
       client.isAlive = false;
-      client.ping();
+      try {
+        client.ping();
+      } catch (e) {}
     });
   }, 30000);
 
@@ -111,12 +113,17 @@ async function startServer() {
     let currentRoom: string | null = null;
 
     ws.on("message", (message: any, isBinary: boolean) => {
+      // Any traffic from the client confirms the socket is alive (protects against proxies dropping WS control pings)
+      ws.isAlive = true;
+
       // 1. Relay binary data directly (only if client is an authenticated member of currentRoom)
       if (isBinary) {
         if (currentRoom && rooms.has(currentRoom) && rooms.get(currentRoom)!.has(ws)) {
           rooms.get(currentRoom)!.forEach((client) => {
             if (client !== ws && client.readyState === WebSocket.OPEN) {
-              client.send(message, { binary: true });
+              try {
+                client.send(message, { binary: true });
+              } catch (e) {}
             }
           });
         }
@@ -137,6 +144,22 @@ async function startServer() {
             ws.send(JSON.stringify({ type: "error", message: "Invalid room identifier." }));
             return;
           }
+
+          // If switching from a different room, cleanly leave the previous room first
+          if (currentRoom && currentRoom !== cleanRoom && rooms.has(currentRoom)) {
+            const oldClients = rooms.get(currentRoom)!;
+            oldClients.delete(ws);
+            if (oldClients.size === 0) {
+              rooms.delete(currentRoom);
+            } else {
+              oldClients.forEach((client) => {
+                if (client.readyState === WebSocket.OPEN) {
+                  client.send(JSON.stringify({ type: "peer-left" }));
+                }
+              });
+            }
+          }
+
           currentRoom = cleanRoom;
           if (!rooms.has(cleanRoom)) {
             rooms.set(cleanRoom, new Set());
@@ -151,13 +174,14 @@ async function startServer() {
             }
           }
 
-          // If this socket was already in room, avoid duplicate
+          // If this socket was already in room, avoid duplicate count
           roomClients.add(ws);
 
           // Prevent more than 2 active peers in a room
           if (roomClients.size > 2) {
             ws.send(JSON.stringify({ type: "error", message: "Room is full. Please try a different code." }));
             roomClients.delete(ws);
+            currentRoom = null;
             return;
           }
           

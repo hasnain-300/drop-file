@@ -12,7 +12,7 @@ import { Download, AlertCircle, RefreshCw, KeyRound, Lock, QrCode, Scan, ArrowLe
 import { toast } from 'react-hot-toast';
 import { QRCodeSVG } from 'qrcode.react';
 import { Html5QrcodeScanner } from 'html5-qrcode';
-import { decryptText, encryptText, deriveKeyFromPin } from '../lib/crypto';
+import { decryptText, encryptText, normalizeEncryptionKey } from '../lib/crypto';
 import { addHistoryRecord, updateHistoryRecord } from '../lib/db';
 import { networkStatus } from '../lib/networkStatus';
 import { TransferRateChart } from '../components/TransferRateChart';
@@ -23,7 +23,10 @@ import { motion, AnimatePresence } from 'motion/react';
 export function Receive() {
   const { roomId } = useParams<{ roomId: string }>();
   const location = useLocation();
-  const [encryptionKey, setEncryptionKey] = useState<string>(location.hash.replace('#', ''));
+  const [encryptionKey, setEncryptionKey] = useState<string>(() => {
+    const raw = location.hash.slice(1);
+    try { return decodeURIComponent(raw); } catch { return raw; }
+  });
   const navigate = useNavigate();
   const { 
     isHotspotActive, 
@@ -153,8 +156,17 @@ export function Receive() {
           }
 
           if (data.type === 'encrypted' && key) {
-            const decrypted = await decryptText(data.payload, key);
-            data = JSON.parse(decrypted);
+            try {
+              const decrypted = await decryptText(data.payload, key);
+              data = JSON.parse(decrypted);
+            } catch (decryptErr) {
+              console.error('Decryption failed - key mismatch:', decryptErr);
+              toast.error('Invalid Secret Key! Please verify the Secret Key matches the sender.', {
+                id: 'key-mismatch',
+                duration: 5000,
+              });
+              return;
+            }
           }
 
           if (data.type === 'battery-status' && data.payload) {
@@ -320,11 +332,20 @@ export function Receive() {
       return;
     }
 
+    let cancelled = false;
+    let isCurrentlyConnected = false;
+    let waitHintTimer: number | undefined;
+
     const initConnection = async () => {
-      let key = location.hash.replace('#', '');
-      if (!key && roomId.length === 4) {
-        key = await deriveKeyFromPin(roomId);
+      let rawHash = '';
+      try {
+        rawHash = decodeURIComponent(location.hash.slice(1));
+      } catch {
+        rawHash = location.hash.slice(1);
       }
+
+      const key = (await normalizeEncryptionKey(rawHash || (roomId.length === 4 ? roomId : undefined))) || '';
+      if (cancelled) return;
       setEncryptionKey(key);
 
       setStatus('connecting');
@@ -332,42 +353,84 @@ export function Receive() {
       const peer = new PeerConnection(roomId, false);
       peerRef.current = peer;
 
+      waitHintTimer = window.setTimeout(() => {
+        if (!cancelled && peerRef.current === peer && !isCurrentlyConnected) {
+          setConnectionDetail(
+            `Still waiting for sender in room #${roomId}. Make sure the sender has this code or signal open.`
+          );
+        }
+      }, 15000);
+
       peer.onError = (msg) => {
-        toast.error(msg);
+        if (!cancelled) toast.error(msg);
+      };
+
+      peer.onStatusMessage = (msg) => {
+        if (!cancelled) setConnectionDetail(msg);
       };
 
       peer.onManualSignal = (signal) => {
-        setLocalSdp(signal);
-        setIsGatheringIce(false);
+        if (!cancelled) {
+          setLocalSdp(signal);
+          setIsGatheringIce(false);
+        }
       };
 
       peer.onTransportModeChange = (mode) => {
-        setTransportMode(mode);
+        if (!cancelled) setTransportMode(mode);
       };
 
       peer.onSignalQualityChange = (q) => {
-        setSignalQuality(q);
+        if (!cancelled) setSignalQuality(q);
       };
 
       peer.onInactivityTick = (rem, trans) => {
-        setIdleCountdown(rem);
-        setIsTransferringActive(trans);
+        if (!cancelled) {
+          setIdleCountdown(rem);
+          setIsTransferringActive(trans);
+        }
+      };
+
+      peer.onPeerLeft = () => {
+        if (cancelled) return;
+        isCurrentlyConnected = false;
+        if (waitHintTimer) {
+          window.clearTimeout(waitHintTimer);
+          waitHintTimer = undefined;
+        }
+        setPeerConnected(false);
+        setStatus('error');
+        setSignalQuality(null);
+        setConnectionDetail('Sender disconnected.');
+        toast.error('Sender disconnected.');
       };
 
       peer.onConnectionStateChange = (state) => {
+        if (cancelled) return;
         console.log("Receive Peer State:", state);
         networkStatus.reportPeerStatus(state as any);
         if (state === 'connecting') {
           setConnectionDetail('Exchanging signals with sender...');
         } else if (state === 'connected') {
+          isCurrentlyConnected = true;
+          if (waitHintTimer) {
+            window.clearTimeout(waitHintTimer);
+            waitHintTimer = undefined;
+          }
           setPeerConnected(true);
           setStatus('connected');
           setSignalQuality(peer.getSignalQuality());
-          toast.success('Connected to sender!');
+          toast.success('Connected to sender!', { id: 'peer-connected' });
         } else if (state === 'disconnected') {
+          isCurrentlyConnected = false;
           setConnectionDetail('Connection unstable, attempting to reconnect...');
           setSignalQuality(null);
         } else if (state === 'failed') {
+          isCurrentlyConnected = false;
+          if (waitHintTimer) {
+            window.clearTimeout(waitHintTimer);
+            waitHintTimer = undefined;
+          }
           setPeerConnected(false);
           setStatus('error');
           setSignalQuality(null);
@@ -375,15 +438,24 @@ export function Receive() {
       };
 
       peer.onDataChannel = (channel) => {
-        setupDataChannel(peer, channel, key);
+        if (!cancelled) {
+          setupDataChannel(peer, channel, key);
+        }
       };
 
       peer.onDisconnect = (reason) => {
+        if (cancelled) return;
+        if (waitHintTimer) {
+          window.clearTimeout(waitHintTimer);
+          waitHintTimer = undefined;
+        }
         setPeerConnected(false);
         setStatus('error');
         if (reason === 'inactivity') {
+          setConnectionDetail('Disconnected due to 1 minute of inactivity.');
           toast.error('Disconnected due to 1 minute of inactivity.');
         } else {
+          setConnectionDetail('Session disconnected.');
           toast.error('Session disconnected.');
         }
       };
@@ -392,8 +464,13 @@ export function Receive() {
     initConnection();
 
     return () => {
+      cancelled = true;
+      if (waitHintTimer) {
+        window.clearTimeout(waitHintTimer);
+      }
       if (peerRef.current) {
         peerRef.current.close();
+        peerRef.current = null;
       }
       // Cleanup URLs
       setFiles(prev => {
@@ -455,8 +532,10 @@ export function Receive() {
         }
       };
 
+      const normalizedManualKey = await normalizeEncryptionKey(manualKey || undefined);
+
       peer.onDataChannel = (channel) => {
-        setupDataChannel(peer, channel, manualKey || undefined);
+        setupDataChannel(peer, channel, normalizedManualKey);
       };
 
       peer.onInactivityTick = (rem, trans) => {
@@ -766,7 +845,7 @@ export function Receive() {
                                 return;
                               }
 
-                              navigate(`/receive/${target}#${manualKey.trim()}`);
+                              navigate(`/receive/${target}#${encodeURIComponent(manualKey.trim())}`);
                             };
 
                             return (
@@ -874,7 +953,22 @@ export function Receive() {
                     </div>
                   </div>
                   <h2 className="text-2xl font-bold text-gray-900 dark:text-white mb-3">Connecting to Peer</h2>
-                  <p className="text-gray-600 dark:text-gray-400 max-w-xs mx-auto">{connectionDetail}</p>
+                  <p className="text-gray-600 dark:text-gray-400 max-w-sm mx-auto mb-8">{connectionDetail}</p>
+                  <button
+                    onClick={() => {
+                      if (peerRef.current) {
+                        peerRef.current.close();
+                        peerRef.current = null;
+                      }
+                      setPeerConnected(false);
+                      setStatus('scanning');
+                      navigate('/receive');
+                    }}
+                    className="inline-flex items-center space-x-2 px-6 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-xl text-sm font-semibold transition-all border border-gray-200 dark:border-gray-700"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Cancel &amp; Go Back</span>
+                  </button>
                 </motion.div>
               )}
 
@@ -983,18 +1077,38 @@ export function Receive() {
                     <AlertCircle className="w-10 h-10 text-red-500" />
                   </div>
                   <h2 className="text-2xl font-bold text-red-900 dark:text-red-100 mb-3">Connection Lost</h2>
-                  <p className="text-red-700/70 dark:text-red-300/70 mb-8 max-w-xs mx-auto">The secure link between devices was interrupted. Please try connecting again.</p>
-                  <motion.button
-                    whileHover={{ scale: 1.02 }}
-                    whileTap={{ scale: 0.98 }}
-                    onClick={() => {
-                      window.location.hash = '';
-                      window.location.reload();
-                    }}
-                    className="px-8 py-3.5 bg-gray-900 dark:bg-white text-white dark:text-gray-900 rounded-2xl font-bold transition-all shadow-xl shadow-gray-900/10 dark:shadow-white/10"
-                  >
-                    Try Reconnecting
-                  </motion.button>
+                  <p className="text-red-700/70 dark:text-red-300/70 mb-8 max-w-sm mx-auto">
+                    {connectionDetail || 'The secure link between devices was interrupted. Please try connecting again.'}
+                  </p>
+                  <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
+                    <motion.button
+                      whileHover={{ scale: 1.02 }}
+                      whileTap={{ scale: 0.98 }}
+                      onClick={() => {
+                        window.location.reload();
+                      }}
+                      className="w-full sm:w-auto px-8 py-3.5 bg-gray-900 dark:bg-white text-white dark:text-gray-900 rounded-2xl font-bold transition-all shadow-xl shadow-gray-900/10 dark:shadow-white/10"
+                    >
+                      Try Reconnecting
+                    </motion.button>
+                    <motion.button
+                      whileHover={{ scale: 1.02 }}
+                      whileTap={{ scale: 0.98 }}
+                      onClick={() => {
+                        if (peerRef.current) {
+                          peerRef.current.close();
+                          peerRef.current = null;
+                        }
+                        setPeerConnected(false);
+                        setStatus('scanning');
+                        navigate('/receive');
+                      }}
+                      className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 px-8 py-3.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-2xl font-bold transition-all border border-gray-200 dark:border-gray-700"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      <span>Go Back</span>
+                    </motion.button>
+                  </div>
                 </motion.div>
               )}
             </AnimatePresence>

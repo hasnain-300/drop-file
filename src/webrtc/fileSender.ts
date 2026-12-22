@@ -6,7 +6,7 @@ export class FileSender {
   private file: File;
   public fileId: number;
   private encryptionKey?: string;
-  private chunkSize = 256 * 1024; // 256KB - Faster for modern WebRTC data channels
+  private chunkSize = 64 * 1024; // 64KB - Universally safe across all browsers (Chrome/Safari/Firefox/Android) and WebSocket relay
   private offset = 0;
   private isCancelled = false;
   private isPaused = false;
@@ -39,7 +39,7 @@ export class FileSender {
   }
 
   public async start() {
-    this.channel.bufferedAmountLowThreshold = 1024 * 1024; // 1MB
+    this.channel.bufferedAmountLowThreshold = 512 * 1024; // 512KB
     
     const metadata = {
       type: "metadata",
@@ -95,7 +95,7 @@ export class FileSender {
               clearTimeout(timeout);
               reject(new Error("Data channel closed"));
             } else {
-              setTimeout(check, 500);
+              setTimeout(check, 250);
             }
           };
           check();
@@ -127,12 +127,17 @@ export class FileSender {
         if (!this.isPaused) {
           if (this.channel.bufferedAmount > this.channel.bufferedAmountLowThreshold) {
             this.isWaitingForBuffer = true;
-            const listener = () => {
-              this.channel.removeEventListener("bufferedamountlow", listener);
+            let resolved = false;
+            const resumeSending = () => {
+              if (resolved) return;
+              resolved = true;
+              this.channel.removeEventListener("bufferedamountlow", resumeSending);
               this.isWaitingForBuffer = false;
               if (!this.isCancelled && !this.isPaused) this.readNextChunk();
             };
-            this.channel.addEventListener("bufferedamountlow", listener);
+            this.channel.addEventListener("bufferedamountlow", resumeSending);
+            // Safety fallback timer in case bufferedamountlow never fires (e.g. WebSocket relay)
+            setTimeout(resumeSending, 80);
           } else {
             this.readNextChunk();
           }

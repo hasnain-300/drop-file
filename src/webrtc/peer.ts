@@ -50,14 +50,23 @@ export class VirtualDataChannel {
     return this.mode;
   }
 
+  public get isRtcOpen(): boolean {
+    return !!this.rtcChannel && this.rtcChannel.readyState === 'open';
+  }
+
   public get readyState(): 'open' | 'connecting' | 'closing' | 'closed' {
     if (this.mode === 'p2p' && this.rtcChannel) {
+      if (this.rtcChannel.readyState === 'open') return 'open';
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) return 'open';
       return this.rtcChannel.readyState;
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return 'open';
     }
-    return 'connecting';
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
+      return 'connecting';
+    }
+    return 'closed';
   }
 
   public get bufferedAmount(): number {
@@ -154,14 +163,22 @@ export class PeerConnection {
   public onTransportModeChange?: (mode: 'p2p' | 'relay') => void;
   public onInactivityTick?: (remainingSeconds: number, isTransferring: boolean) => void;
   public onSignalQualityChange?: (quality: PeerSignalQuality) => void;
+  public onStatusMessage?: (message: string) => void;
 
   private pingInterval?: number;
   private wsPingInterval?: number;
   private inactivityCheckInterval?: number;
+  private relayFallbackTimer?: number;
+  private offerTimer?: number;
+  private wsReconnectTimer?: number;
   private lastActivityTime = Date.now();
   private readonly INACTIVITY_LIMIT = 60 * 1000; // 1 minute (60 seconds)
   private isTransferring = false;
   private isHandshakeEstablished = false;
+  private isPeerPresent = false;
+  private isP2PConnected = false;
+  private isRelayActive = false;
+  private hasNotifiedConnected = false;
   public connectionMode: 'p2p' | 'relay' = 'p2p';
   private signalQuality: PeerSignalQuality = {
     level: 0,
@@ -384,6 +401,13 @@ export class PeerConnection {
     this.inactivityCheckInterval = window.setInterval(() => {
       if (this.isClosing) return;
 
+      // CRITICAL: Only enforce inactivity disconnect while a peer is actually connected.
+      // Never kill a waiting sender room before a receiver has even had a chance to connect!
+      if (!this.isP2PConnected && !this.isRelayActive) {
+        this.lastActivityTime = Date.now();
+        return;
+      }
+
       if (this.isTransferring) {
         // While files are transferring, keep activity alive
         this.resetActivity();
@@ -409,19 +433,48 @@ export class PeerConnection {
   private setupWebSocket() {
     if (this.isClosing || this.isManualMode) return;
 
-    if (this.ws) {
-      try { this.ws.close(); } catch(e) {}
+    if (this.wsReconnectTimer) {
+      window.clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = undefined;
     }
 
-    this.ws = new WebSocket(getSocketUrl());
+    if (this.ws) {
+      try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch (e) {}
+      this.ws = null;
+    }
+
+    const socketUrl = getSocketUrl();
+    console.log("[WS] Connecting to signaling server:", socketUrl);
+    this.onStatusMessage?.('Connecting to signaling server...');
+
+    try {
+      this.ws = new WebSocket(socketUrl);
+    } catch (err) {
+      console.error("[WS] Failed to construct WebSocket", err);
+      this.scheduleReconnect();
+      return;
+    }
+
     this.dataChannel.setWebSocket(this.ws);
     
     // Set binaryType to arraybuffer so file chunks are received as ArrayBuffer
     this.ws.binaryType = "arraybuffer";
 
     this.ws.onopen = () => {
+      if (this.isClosing) return;
       console.log("[WS] Signaling WebSocket opened for room:", this.roomId);
       this.reconnectAttempts = 0;
+      this.onStatusMessage?.(
+        this.isInitiator
+          ? 'Waiting for receiver to enter code...'
+          : `Joined room #${this.roomId}. Waiting for sender...`
+      );
       this.ws?.send(JSON.stringify({ type: "join", room: this.roomId }));
       
       // Send queued signals
@@ -440,6 +493,8 @@ export class PeerConnection {
     };
 
     this.ws.onmessage = async (event) => {
+      if (this.isClosing) return;
+
       // 1. If binary message, it's a file chunk relayed via WebSocket
       if (event.data instanceof ArrayBuffer) {
         this.resetActivity();
@@ -450,6 +505,9 @@ export class PeerConnection {
       // 2. Text message
       try {
         const data = JSON.parse(event.data);
+        if (data.type === "ws-pong") {
+          return;
+        }
         if (data.type === "error") {
           this.onError?.(data.message);
           this.onConnectionStateChange?.('failed');
@@ -458,30 +516,59 @@ export class PeerConnection {
 
         if (data.type === "peer-joined") {
           console.log("[WS] Peer joined room. Exchanging handshake...");
+          this.isPeerPresent = true;
+          this.resetActivity();
+          this.onStatusMessage?.('Partner found! Establishing secure connection...');
           
-          // Send relay handshake immediately so both peers can communicate even if WebRTC P2P fails on hotspot
-          this.ws?.send(JSON.stringify({
-            type: "relay-data",
-            room: this.roomId,
-            payload: JSON.stringify({ type: "__relay_handshake__", from: this.isInitiator ? "initiator" : "responder" })
-          }));
+          // Send relay handshake immediately so both peers know partner is live
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({
+              type: "relay-data",
+              room: this.roomId,
+              payload: JSON.stringify({
+                type: "__relay_handshake__",
+                from: this.isInitiator ? "initiator" : "responder"
+              })
+            }));
+          }
 
-          // Fallback timer: if P2P does not connect within 3.5s (common on mobile hotspot due to mDNS/NAT loopback),
-          // activate Relay mode so users can immediately connect and transfer without failing!
-          setTimeout(() => {
-            if (!this.isClosing && this.connectionMode !== 'p2p' && this.ws?.readyState === WebSocket.OPEN) {
-              console.log("[Connection] WebRTC P2P not yet established. Activating Relay mode for 100% connectivity...");
+          // Fallback timer: if direct WebRTC P2P does not connect within 2.5s (common on mobile hotspots,
+          // carrier NATs, and separate networks), automatically activate high-speed WebSocket Relay mode!
+          if (this.relayFallbackTimer) window.clearTimeout(this.relayFallbackTimer);
+          this.relayFallbackTimer = window.setTimeout(() => {
+            if (!this.isClosing && !this.isP2PConnected && !this.isRelayActive && this.ws?.readyState === WebSocket.OPEN) {
+              console.log("[Connection] Direct P2P still pending. Activating high-speed Relay mode...");
               this.activateRelayMode();
             }
-          }, 3500);
+          }, 2500);
 
-          if (this.isInitiator) {
-            setTimeout(() => this.createOffer(), 300);
+          if (this.isInitiator && !this.isP2PConnected) {
+            if (this.offerTimer) window.clearTimeout(this.offerTimer);
+            this.offerTimer = window.setTimeout(() => {
+              if (!this.isClosing && !this.isP2PConnected && this.pc.signalingState === 'stable') {
+                this.createOffer();
+              }
+            }, 250);
           }
         } else if (data.type === "peer-left") {
           console.log("[WS] Peer left room");
-          this.onPeerLeft?.();
+          this.isPeerPresent = false;
+          this.isHandshakeEstablished = false;
+          if (this.relayFallbackTimer) {
+            window.clearTimeout(this.relayFallbackTimer);
+            this.relayFallbackTimer = undefined;
+          }
+          // Only notify disconnect if we weren't keeping an active direct P2P link
+          if (!this.isP2PConnected) {
+            this.isRelayActive = false;
+            this.hasNotifiedConnected = false;
+            this.stopPing();
+            this.onPeerLeft?.();
+            this.onConnectionStateChange?.('disconnected');
+          }
         } else if (data.type === "signal") {
+          this.isPeerPresent = true;
+          this.resetActivity();
           await this.handleSignal(data.payload);
         } else if (data.type === "relay-data") {
           // Relayed application message or control packet
@@ -491,9 +578,41 @@ export class PeerConnection {
               const parsed = JSON.parse(data.payload);
               if (parsed.type === "__relay_handshake__") {
                 console.log("[Relay] Handshake received from peer");
+                this.isPeerPresent = true;
                 this.isHandshakeEstablished = true;
-                if (this.connectionMode !== 'p2p') {
-                  this.activateRelayMode();
+                // Acknowledge handshake so partner can connect immediately too
+                if (this.ws?.readyState === WebSocket.OPEN) {
+                  this.ws.send(JSON.stringify({
+                    type: "relay-data",
+                    room: this.roomId,
+                    payload: JSON.stringify({
+                      type: "__relay_handshake_ack__",
+                      from: this.isInitiator ? "initiator" : "responder"
+                    })
+                  }));
+                }
+                // Give direct P2P a short 1.2s head start, otherwise connect immediately via relay
+                if (!this.isP2PConnected && !this.isRelayActive) {
+                  if (this.relayFallbackTimer) window.clearTimeout(this.relayFallbackTimer);
+                  this.relayFallbackTimer = window.setTimeout(() => {
+                    if (!this.isClosing && !this.isP2PConnected && !this.isRelayActive && this.ws?.readyState === WebSocket.OPEN) {
+                      this.activateRelayMode();
+                    }
+                  }, 1200);
+                }
+                return;
+              }
+              if (parsed.type === "__relay_handshake_ack__") {
+                console.log("[Relay] Handshake ACK received from peer");
+                this.isPeerPresent = true;
+                this.isHandshakeEstablished = true;
+                if (!this.isP2PConnected && !this.isRelayActive) {
+                  if (this.relayFallbackTimer) window.clearTimeout(this.relayFallbackTimer);
+                  this.relayFallbackTimer = window.setTimeout(() => {
+                    if (!this.isClosing && !this.isP2PConnected && !this.isRelayActive && this.ws?.readyState === WebSocket.OPEN) {
+                      this.activateRelayMode();
+                    }
+                  }, 1200);
                 }
                 return;
               }
@@ -517,6 +636,10 @@ export class PeerConnection {
               }
             } catch (e) {}
           }
+          // If receiving real relayed data before timer expired, activate relay immediately so message isn't lost!
+          if (!this.isP2PConnected && !this.isRelayActive) {
+            this.activateRelayMode();
+          }
           this.dataChannel.dispatchRelayMessage(data.payload);
         }
       } catch (e) {
@@ -526,28 +649,86 @@ export class PeerConnection {
 
     this.ws.onerror = (err) => {
       console.error("[WS] Signaling WebSocket error", err);
+      this.onStatusMessage?.('Signaling server connection error. Retrying...');
     };
 
     this.ws.onclose = () => {
       console.log("[WS] Signaling WebSocket closed");
-      if (this.wsPingInterval) window.clearInterval(this.wsPingInterval);
-      
-      if (!this.isClosing && this.reconnectAttempts < this.maxReconnectAttempts) {
-        this.reconnectAttempts++;
-        const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 8000);
-        setTimeout(() => this.setupWebSocket(), delay);
+      if (this.wsPingInterval) {
+        window.clearInterval(this.wsPingInterval);
+        this.wsPingInterval = undefined;
+      }
+      if (!this.isClosing && !this.isManualMode) {
+        this.scheduleReconnect();
       }
     };
   }
 
+  private scheduleReconnect() {
+    if (this.isClosing || this.isManualMode) return;
+    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+      if (!this.isP2PConnected) {
+        this.onStatusMessage?.('Unable to reach signaling server. Check your connection and try again.');
+        this.onConnectionStateChange?.('failed');
+      }
+      return;
+    }
+    this.reconnectAttempts++;
+    const delay = Math.min(1000 * Math.pow(1.6, this.reconnectAttempts), 6000);
+    this.onStatusMessage?.(`Reconnecting to server (${this.reconnectAttempts}/${this.maxReconnectAttempts})...`);
+    if (this.wsReconnectTimer) window.clearTimeout(this.wsReconnectTimer);
+    this.wsReconnectTimer = window.setTimeout(() => {
+      this.setupWebSocket();
+    }, delay);
+  }
+
   private activateRelayMode() {
-    if (this.connectionMode === 'p2p') return; // already direct P2P
+    if (this.isClosing || this.isP2PConnected || this.isRelayActive) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+    if (this.relayFallbackTimer) {
+      window.clearTimeout(this.relayFallbackTimer);
+      this.relayFallbackTimer = undefined;
+    }
+
+    console.log("[Connection] Activating high-speed Relay mode");
+    this.isRelayActive = true;
     this.connectionMode = 'relay';
     this.dataChannel.setMode('relay');
+    this.resetActivity();
     this.startPing();
     this.onTransportModeChange?.('relay');
-    this.onConnectionStateChange?.('connected');
+    this.onStatusMessage?.('Connected via high-speed secure relay');
     this.onDataChannel?.(this.dataChannel);
+    if (!this.hasNotifiedConnected) {
+      this.hasNotifiedConnected = true;
+      this.onConnectionStateChange?.('connected');
+    }
+  }
+
+  private activateP2PMode() {
+    if (this.isClosing) return;
+    if (this.relayFallbackTimer) {
+      window.clearTimeout(this.relayFallbackTimer);
+      this.relayFallbackTimer = undefined;
+    }
+
+    const wasAlreadyP2P = this.isP2PConnected;
+    this.isP2PConnected = true;
+    this.isRelayActive = false;
+    this.connectionMode = 'p2p';
+    this.dataChannel.setMode('p2p');
+    this.resetActivity();
+    this.startPing();
+    this.onTransportModeChange?.('p2p');
+    this.onStatusMessage?.('Connected directly (P2P)');
+    if (!wasAlreadyP2P) {
+      this.onDataChannel?.(this.dataChannel);
+    }
+    if (!this.hasNotifiedConnected) {
+      this.hasNotifiedConnected = true;
+      this.onConnectionStateChange?.('connected');
+    }
   }
 
   private setupPeerConnection() {
@@ -568,15 +749,12 @@ export class PeerConnection {
     this.pc.oniceconnectionstatechange = () => {
       console.log("[WebRTC] ICE Connection State:", this.pc.iceConnectionState);
       if (this.pc.iceConnectionState === 'failed') {
-        console.warn("[WebRTC] ICE failed (likely mobile hotspot NAT loopback or mDNS restriction)");
-        // Attempt ICE restart for P2P, but DO NOT drop session if Relay is available
-        try {
-          this.pc.restartIce();
-        } catch (e) {}
-
+        console.warn("[WebRTC] ICE failed (likely mobile hotspot NAT loopback or carrier NAT)");
         if (!this.isManualMode && this.ws?.readyState === WebSocket.OPEN) {
-          this.activateRelayMode();
-        } else {
+          if (!this.isP2PConnected) {
+            this.activateRelayMode();
+          }
+        } else if (!this.isRelayActive && !this.isP2PConnected) {
           this.onConnectionStateChange?.('failed');
         }
       }
@@ -587,28 +765,38 @@ export class PeerConnection {
       const state = this.pc.connectionState;
       
       if (state === 'connected') {
-        this.connectionMode = 'p2p';
-        this.dataChannel.setMode('p2p');
-        this.startPing();
-        this.onTransportModeChange?.('p2p');
-        this.onConnectionStateChange?.(state);
+        // Only promote to P2P if data channel is also open (avoid premature switch before dc opens)
+        if (this.dataChannel.isRtcOpen) {
+          this.activateP2PMode();
+        }
       } else if (state === 'disconnected') {
-        console.log("[WebRTC] P2P disconnected, checking relay fallback...");
+        this.isP2PConnected = false;
+        // If WebSocket relay is available, seamlessly fall back to Relay mode without dropping session!
         if (!this.isManualMode && this.ws?.readyState === WebSocket.OPEN) {
-          this.activateRelayMode();
-        } else {
+          if (!this.isRelayActive) {
+            this.activateRelayMode();
+          }
+        } else if (!this.isRelayActive) {
+          this.hasNotifiedConnected = false;
           this.onConnectionStateChange?.(state);
         }
       } else if (state === 'failed') {
+        this.isP2PConnected = false;
         if (!this.isManualMode && this.ws?.readyState === WebSocket.OPEN) {
-          console.log("[WebRTC] P2P failed, continuing seamlessly on Relay mode");
-          this.activateRelayMode();
-        } else {
+          if (!this.isRelayActive) {
+            this.activateRelayMode();
+          }
+        } else if (!this.isRelayActive) {
+          this.hasNotifiedConnected = false;
           this.onConnectionStateChange?.(state);
         }
       } else if (state === 'closed') {
-        this.stopPing();
-        this.onConnectionStateChange?.(state);
+        this.isP2PConnected = false;
+        if (!this.isRelayActive) {
+          this.stopPing();
+          this.hasNotifiedConnected = false;
+          this.onConnectionStateChange?.(state);
+        }
       }
     };
 
@@ -619,24 +807,33 @@ export class PeerConnection {
       this.dataChannel.setRtcChannel(rtcDc);
       rtcDc.onopen = () => {
         console.log("[WebRTC] Initiator DataChannel opened (P2P active)");
-        this.connectionMode = 'p2p';
-        this.dataChannel.setMode('p2p');
-        this.startPing();
-        this.onTransportModeChange?.('p2p');
-        this.onConnectionStateChange?.('connected');
-        this.onDataChannel?.(this.dataChannel);
+        this.activateP2PMode();
+      };
+      rtcDc.onclose = () => {
+        if (this.isP2PConnected && !this.isClosing) {
+          this.isP2PConnected = false;
+          if (!this.isManualMode && this.ws?.readyState === WebSocket.OPEN) {
+            this.activateRelayMode();
+          }
+        }
       };
     } else {
       this.pc.ondatachannel = (event) => {
         console.log("[WebRTC] Responder DataChannel received (P2P active)");
         this.dataChannel.setRtcChannel(event.channel);
+        if (event.channel.readyState === 'open') {
+          this.activateP2PMode();
+        }
         event.channel.onopen = () => {
-          this.connectionMode = 'p2p';
-          this.dataChannel.setMode('p2p');
-          this.startPing();
-          this.onTransportModeChange?.('p2p');
-          this.onConnectionStateChange?.('connected');
-          this.onDataChannel?.(this.dataChannel);
+          this.activateP2PMode();
+        };
+        event.channel.onclose = () => {
+          if (this.isP2PConnected && !this.isClosing) {
+            this.isP2PConnected = false;
+            if (!this.isManualMode && this.ws?.readyState === WebSocket.OPEN) {
+              this.activateRelayMode();
+            }
+          }
         };
       };
     }
@@ -837,8 +1034,26 @@ export class PeerConnection {
   public close() {
     this.isClosing = true;
     this.stopPing();
-    if (this.wsPingInterval) window.clearInterval(this.wsPingInterval);
-    if (this.inactivityCheckInterval) window.clearInterval(this.inactivityCheckInterval);
+    if (this.wsPingInterval) {
+      window.clearInterval(this.wsPingInterval);
+      this.wsPingInterval = undefined;
+    }
+    if (this.inactivityCheckInterval) {
+      window.clearInterval(this.inactivityCheckInterval);
+      this.inactivityCheckInterval = undefined;
+    }
+    if (this.relayFallbackTimer) {
+      window.clearTimeout(this.relayFallbackTimer);
+      this.relayFallbackTimer = undefined;
+    }
+    if (this.offerTimer) {
+      window.clearTimeout(this.offerTimer);
+      this.offerTimer = undefined;
+    }
+    if (this.wsReconnectTimer) {
+      window.clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = undefined;
+    }
     
     try {
       if (this.ws?.readyState === WebSocket.OPEN) {
@@ -847,11 +1062,18 @@ export class PeerConnection {
     } catch (e) {}
 
     try {
-      this.pc.close();
+      if (this.ws) {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
+        this.ws.onclose = null;
+        this.ws.close();
+        this.ws = null;
+      }
     } catch (e) {}
 
     try {
-      this.ws?.close();
+      this.pc.close();
     } catch (e) {}
   }
 }
