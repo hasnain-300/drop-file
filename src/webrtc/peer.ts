@@ -168,11 +168,13 @@ export class PeerConnection {
   private pingInterval?: number;
   private wsPingInterval?: number;
   private inactivityCheckInterval?: number;
+  private inactivityCloseTimer?: number;
   private relayFallbackTimer?: number;
   private offerTimer?: number;
   private wsReconnectTimer?: number;
   private lastActivityTime = Date.now();
-  private readonly INACTIVITY_LIMIT = 60 * 1000; // 1 minute (60 seconds)
+  private INACTIVITY_LIMIT = 60 * 1000; // Default 1 minute (60 seconds); 0 = disabled
+  private hasTriggeredInactivity = false;
   private isTransferring = false;
   private isHandshakeEstablished = false;
   private isPeerPresent = false;
@@ -249,6 +251,23 @@ export class PeerConnection {
 
   public resetActivity() {
     this.lastActivityTime = Date.now();
+    this.hasTriggeredInactivity = false;
+    if (this.isP2PConnected || this.isRelayActive) {
+      this.onInactivityTick?.(this.getRemainingInactivitySeconds(), this.isTransferring);
+    }
+  }
+
+  public setInactivityLimit(seconds: number) {
+    this.INACTIVITY_LIMIT = seconds > 0 ? seconds * 1000 : 0;
+    this.lastActivityTime = Date.now();
+    this.hasTriggeredInactivity = false;
+    if (this.isP2PConnected || this.isRelayActive) {
+      this.onInactivityTick?.(this.getRemainingInactivitySeconds(), this.isTransferring);
+    }
+  }
+
+  public getInactivityLimitSeconds(): number {
+    return this.INACTIVITY_LIMIT > 0 ? Math.round(this.INACTIVITY_LIMIT / 1000) : 0;
   }
 
   public setTransferring(active: boolean) {
@@ -259,6 +278,7 @@ export class PeerConnection {
   }
 
   public getRemainingInactivitySeconds(): number {
+    if (this.INACTIVITY_LIMIT <= 0) return 0;
     const elapsed = Date.now() - this.lastActivityTime;
     return Math.max(0, Math.ceil((this.INACTIVITY_LIMIT - elapsed) / 1000));
   }
@@ -405,27 +425,43 @@ export class PeerConnection {
       // Never kill a waiting sender room before a receiver has even had a chance to connect!
       if (!this.isP2PConnected && !this.isRelayActive) {
         this.lastActivityTime = Date.now();
+        this.hasTriggeredInactivity = false;
+        return;
+      }
+
+      // Disabled when user selects "Off" (0 seconds)
+      if (this.INACTIVITY_LIMIT <= 0) {
+        this.lastActivityTime = Date.now();
+        this.onInactivityTick?.(0, this.isTransferring);
         return;
       }
 
       if (this.isTransferring) {
         // While files are transferring, keep activity alive
-        this.resetActivity();
+        this.lastActivityTime = Date.now();
+        this.hasTriggeredInactivity = false;
+        this.onInactivityTick?.(this.getRemainingInactivitySeconds(), true);
+        return;
       }
 
       const elapsed = Date.now() - this.lastActivityTime;
       const remainingSeconds = Math.max(0, Math.ceil((this.INACTIVITY_LIMIT - elapsed) / 1000));
 
-      this.onInactivityTick?.(remainingSeconds, this.isTransferring);
+      this.onInactivityTick?.(remainingSeconds, false);
 
-      if (elapsed >= this.INACTIVITY_LIMIT) {
-        console.log("[Inactivity] 1 minute elapsed without activity. Disconnecting session...");
+      if (elapsed >= this.INACTIVITY_LIMIT && !this.hasTriggeredInactivity) {
+        this.hasTriggeredInactivity = true;
+        console.log("[Inactivity] Idle timeout reached. Disconnecting session...");
         try {
           this.sendMessage?.({ type: 'disconnect', reason: 'inactivity' }).catch(() => {});
         } catch (e) {}
 
         this.onDisconnect?.('inactivity');
-        this.close();
+        // Small delay so the partner peer receives the inactivity disconnect message before socket closes
+        if (this.inactivityCloseTimer) window.clearTimeout(this.inactivityCloseTimer);
+        this.inactivityCloseTimer = window.setTimeout(() => {
+          this.close();
+        }, 180);
       }
     }, 1000);
   }
@@ -571,8 +607,9 @@ export class PeerConnection {
           this.resetActivity();
           await this.handleSignal(data.payload);
         } else if (data.type === "relay-data") {
-          // Relayed application message or control packet
-          this.resetActivity();
+          // Do NOT blindly reset inactivity here: pings, pongs, handshakes, and encrypted
+          // battery heartbeats must NOT keep an idle session alive. Real activity is reset
+          // in Send/Receive after decrypting non-heartbeat messages and on binary file chunks.
           if (typeof data.payload === 'string') {
             try {
               const parsed = JSON.parse(data.payload);
@@ -1041,6 +1078,10 @@ export class PeerConnection {
     if (this.inactivityCheckInterval) {
       window.clearInterval(this.inactivityCheckInterval);
       this.inactivityCheckInterval = undefined;
+    }
+    if (this.inactivityCloseTimer) {
+      window.clearTimeout(this.inactivityCloseTimer);
+      this.inactivityCloseTimer = undefined;
     }
     if (this.relayFallbackTimer) {
       window.clearTimeout(this.relayFallbackTimer);

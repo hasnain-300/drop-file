@@ -23,7 +23,9 @@ class NetworkStatusManager {
   private status: NetworkStatusType = 'online';
   private listeners: Set<NetworkListener> = new Set();
   private lastChecked = Date.now();
-  private checkInterval?: number;
+  private checkTimeout?: number;
+  private isChecking = false;
+  private backoffMs = 45000;
   private message = 'Network connection normal';
 
   constructor() {
@@ -51,6 +53,9 @@ class NetworkStatusManager {
   }
 
   public async checkNow(): Promise<NetworkHealthState> {
+    if (this.isChecking) {
+      return this.getState();
+    }
     if (typeof navigator !== 'undefined') {
       this.isOnline = navigator.onLine;
     }
@@ -63,18 +68,27 @@ class NetworkStatusManager {
       return this.getState();
     }
 
+    this.isChecking = true;
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 3000);
-      const res = await fetch('/api/health', { signal: controller.signal });
+      const res = await fetch('/api/health', { signal: controller.signal, cache: 'no-store' });
       clearTimeout(timeoutId);
 
+      if (res.status === 429) {
+        // Back off on rate limit instead of spamming or falsely flagging network as compromised
+        this.backoffMs = Math.min(180000, this.backoffMs * 2);
+        return this.getState();
+      }
+
       if (res.ok) {
+        this.backoffMs = 45000;
         this.status = 'online';
         this.p2pAvailable = true;
         this.signalingAvailable = true;
         this.message = 'Network connection normal and responsive.';
       } else {
+        this.backoffMs = Math.min(120000, this.backoffMs * 1.5);
         this.status = 'compromised';
         this.signalingAvailable = false;
         this.message = 'Signaling server response degraded.';
@@ -87,6 +101,8 @@ class NetworkStatusManager {
         this.signalingAvailable = true;
         this.message = 'Local network active.';
       }
+    } finally {
+      this.isChecking = false;
     }
     this.lastChecked = Date.now();
     this.notify();
@@ -94,10 +110,16 @@ class NetworkStatusManager {
   }
 
   private startHealthCheck() {
-    // Periodic light health ping to ensure connection isn't a dead captive portal
-    this.checkInterval = window.setInterval(() => {
-      this.checkNow();
-    }, 15000);
+    const schedule = () => {
+      if (this.checkTimeout) window.clearTimeout(this.checkTimeout);
+      this.checkTimeout = window.setTimeout(async () => {
+        if (typeof document === 'undefined' || !document.hidden) {
+          await this.checkNow();
+        }
+        schedule();
+      }, this.backoffMs);
+    };
+    schedule();
   }
 
   public reportPeerStatus(p2pState: 'connected' | 'connecting' | 'disconnected' | 'failed' | 'closed') {

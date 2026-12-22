@@ -18,6 +18,8 @@ import { SessionMetricsButton } from './components/SessionMetricsModal';
 import { ResetProvider, useReset } from './context/ResetContext';
 import { InstallProvider, useInstall } from './context/InstallContext';
 import { HotspotProvider, useHotspot } from './context/HotspotContext';
+import { IdleTimerProvider } from './context/IdleTimerContext';
+import { IdleTimerBadge } from './components/IdleTimerBadge';
 import { InstallModal } from './components/InstallModal';
 import { InstallNavbarBanner } from './components/InstallNavbarBanner';
 import { HotspotFloatingIndicator } from './components/HotspotFloatingIndicator';
@@ -267,6 +269,7 @@ function Navbar() {
           <div className="flex items-center space-x-2 sm:space-x-3">
             {/* Desktop / Tablet: Navbar Status Buttons */}
             <div className="hidden md:flex items-center space-x-2.5">
+              <IdleTimerBadge variant="navbar" />
               <SessionMetricsButton variant="navbar" />
               <NetworkStatusIndicator variant="navbar" />
             </div>
@@ -293,8 +296,9 @@ export default function App() {
   return (
     <InstallProvider>
       <HotspotProvider>
-        <ResetProvider>
-          <Router>
+        <IdleTimerProvider>
+          <ResetProvider>
+            <Router>
             <Toaster 
               position="bottom-center" 
               toastOptions={{ 
@@ -338,12 +342,14 @@ export default function App() {
                 className="fixed bottom-5 right-4 z-40 md:hidden flex flex-col items-end space-y-2 pointer-events-auto"
                 aria-label="Mobile Floating Status Actions"
               >
+                <IdleTimerBadge variant="floating" />
                 <SessionMetricsButton variant="floating" />
                 <NetworkStatusIndicator variant="floating" />
               </div>
             </div>
           </Router>
-        </ResetProvider>
+          </ResetProvider>
+        </IdleTimerProvider>
       </HotspotProvider>
     </InstallProvider>
   );

@@ -14,6 +14,10 @@ export default defineConfig(() => {
         includeAssets: ['favicon.svg'],
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
         },
         manifest: {
           name: 'Fast Share - File Transfer',

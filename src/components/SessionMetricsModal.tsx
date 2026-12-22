@@ -32,8 +32,12 @@ export const SessionMetricsButton: React.FC<SessionMetricsButtonProps> = ({ vari
           aria-label="Session Transfer Rates"
         >
           <Activity className={`w-3.5 h-3.5 ${metrics.isActive ? 'text-emerald-400 animate-pulse' : 'text-blue-400'}`} />
-          <span className="font-mono">{formatBytes(metrics.totalBytesTransferred)}</span>
-          <BarChart3 className="w-3 h-3 opacity-60 hidden sm:inline" />
+          <span className="font-mono text-xs text-white font-bold">
+            {formatBytes(metrics.totalBytesTransferred)}
+            {metrics.isActive && (
+                <span className="text-emerald-400 ml-1 text-[10px]">({formatSpeed(metrics.currentSpeedBps)})</span>
+            )}</span>
+          <BarChart3 className="w-3.5 h-3.5 text-blue-400 ml-1 opacity-80" />
         </motion.button>
       ) : (
         /* Floating Action Button for mobile screen bottom-right */
@@ -50,7 +54,7 @@ export const SessionMetricsButton: React.FC<SessionMetricsButtonProps> = ({ vari
             <span className="font-mono text-xs text-white font-bold">
               {formatBytes(metrics.totalBytesTransferred)}
               {metrics.isActive && (
-                <span className="text-emerald-400 ml-1 text-[10px]">({formatSpeed(metrics.currentRateBps)})</span>
+                <span className="text-emerald-400 ml-1 text-[10px]">({formatSpeed(metrics.currentSpeedBps)})</span>
               )}
             </span>
           </div>

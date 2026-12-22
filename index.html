@@ -70,7 +70,7 @@
   </head>
   <body style="background-color: #020617; color: #f8fafc; margin: 0; min-height: 100vh;">
     <div id="root">
-      <div class="fs-preloader">
+      <div id="fs-preloader" class="fs-preloader">
         <div class="fs-icon-box">
           <div class="fs-spin-ring"></div>
           <svg style="width: 36px; height: 36px; color: white;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
@@ -79,14 +79,87 @@
         </div>
         <div style="font-size: 24px; font-weight: 900; letter-spacing: -0.04em; margin-bottom: 6px; background: linear-gradient(to right, #ffffff, #94a3b8); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">Fast Share</div>
         <div id="fs-loader-text" style="font-size: 13px; color: #64748b; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;">Loading application...</div>
+        <div id="fs-loader-fallback" style="display: none; margin-top: 20px; max-width: 340px;">
+          <div id="fs-loader-error" style="font-size: 12px; color: #94a3b8; margin-bottom: 14px; line-height: 1.5;">
+            Taking longer than expected to load. If a rate limit or cached version occurred, clear cache and retry.
+          </div>
+          <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
+            <button
+              type="button"
+              onclick="window.location.reload()"
+              style="padding: 10px 18px; border-radius: 12px; border: none; background: #2563eb; color: #ffffff; font-size: 13px; font-weight: 700; cursor: pointer;"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onclick="window.__fsClearAndReload && window.__fsClearAndReload()"
+              style="padding: 10px 18px; border-radius: 12px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; font-size: 13px; font-weight: 700; cursor: pointer;"
+            >
+              Clear Cache &amp; Reload
+            </button>
+          </div>
+        </div>
       </div>
       <script>
-        try {
-          if (sessionStorage.getItem('fs_reset_reloaded') === 'true') {
-            var el = document.getElementById('fs-loader-text');
-            if (el) el.innerText = 'Restoring Fast Share...';
+        (function () {
+          try {
+            if (sessionStorage.getItem('fs_reset_reloaded') === 'true') {
+              var el = document.getElementById('fs-loader-text');
+              if (el) el.innerText = 'Restoring Fast Share...';
+            }
+          } catch (e) {}
+
+          window.__fsClearAndReload = function () {
+            var finish = function () { window.location.reload(); };
+            try {
+              var tasks = [];
+              if ('serviceWorker' in navigator) {
+                tasks.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                }));
+              }
+              if ('caches' in window) {
+                tasks.push(caches.keys().then(function (keys) {
+                  return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                }));
+              }
+              Promise.all(tasks).then(finish, finish);
+            } catch (e) {
+              finish();
+            }
+          };
+
+          function showFallback(message) {
+            var preloader = document.getElementById('fs-preloader');
+            if (!preloader) return;
+            var fallback = document.getElementById('fs-loader-fallback');
+            var errorEl = document.getElementById('fs-loader-error');
+            var labelEl = document.getElementById('fs-loader-text');
+            if (labelEl) labelEl.innerText = 'Could not finish loading';
+            if (errorEl && message) errorEl.innerText = message;
+            if (fallback) fallback.style.display = 'block';
           }
-        } catch (e) {}
+
+          window.addEventListener('error', function (evt) {
+            if (!document.getElementById('fs-preloader')) return;
+            var target = evt && evt.target;
+            if (target && target.tagName && target.tagName !== 'SCRIPT') return;
+            var msg = (evt && evt.message) ? evt.message : 'A required script failed to load. Please clear cache and retry.';
+            showFallback(msg);
+          }, true);
+
+          window.addEventListener('unhandledrejection', function () {
+            if (!document.getElementById('fs-preloader')) return;
+            showFallback('Failed to initialize the app. Please retry.');
+          });
+
+          setTimeout(function () {
+            if (document.getElementById('fs-preloader')) {
+              showFallback('Taking longer than expected to load. If a stale cache or rate limit occurred, click below to retry.');
+            }
+          }, 10000);
+        })();
       </script>
     </div>
     <script type="module" src="/src/main.tsx"></script>

@@ -166,15 +166,16 @@ class SessionMetricsManager {
 export const sessionMetrics = new SessionMetricsManager();
 
 export function formatBytes(bytes: number, decimals = 1): string {
-  if (bytes === 0) return '0 B';
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1) return `${bytes.toFixed(0)} B`;
   const k = 1024;
   const dm = decimals < 0 ? 0 : decimals;
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const i = Math.max(0, Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k))));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
 }
 
 export function formatSpeed(bytesPerSec: number): string {
-  if (bytesPerSec <= 0) return '0 B/s';
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 B/s';
   return `${formatBytes(bytesPerSec)}/s`;
 }

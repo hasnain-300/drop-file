@@ -82,35 +82,82 @@ export function HotspotProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Poll for active network hotspot signals (enables instant zero-config receiver discovery)
+  // Poll for active network hotspot signals gently (prevents HTTP 429 / rate limit errors)
   useEffect(() => {
     let isMounted = true;
+    let isFetching = false;
+    let timeoutId: number | undefined;
+    let backoffMs = 15000;
+    let lastFetchTime = 0;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!isMounted) return;
+      if (timeoutId) window.clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(checkActiveSignal, delayMs);
+    };
+
     const checkActiveSignal = async () => {
+      if (!isMounted) return;
+      // Pause polling when tab is hidden or offline
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleNext(backoffMs);
+        return;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        scheduleNext(backoffMs);
+        return;
+      }
+      if (isFetching) {
+        scheduleNext(backoffMs);
+        return;
+      }
+
+      isFetching = true;
+      lastFetchTime = Date.now();
       try {
-        const res = await fetch('/api/hotspot/active');
+        const res = await fetch('/api/hotspot/active', { cache: 'no-store' });
+        if (!isMounted) return;
+        if (res.status === 429) {
+          // Exponential backoff on rate limit (30s -> 60s -> 120s)
+          backoffMs = Math.min(120000, backoffMs * 2);
+          return;
+        }
         if (res.ok) {
+          backoffMs = 15000;
           const data = await res.json();
           if (!isMounted) return;
           if (data.active && data.signal) {
-            setDetectedSignal({ 
-              roomId: data.signal.roomId, 
+            setDetectedSignal({
+              roomId: data.signal.roomId,
               ssid: data.signal.ssid,
-              senderDeviceId: data.signal.senderDeviceId 
+              senderDeviceId: data.signal.senderDeviceId,
             });
           } else {
             setDetectedSignal(null);
           }
         }
-      } catch (err) {
-        // Ignore network errors in offline/poll
+      } catch {
+        // Ignore network errors during offline / reconnect
+        backoffMs = Math.min(60000, Math.max(backoffMs, 30000));
+      } finally {
+        isFetching = false;
+        scheduleNext(backoffMs);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden && Date.now() - lastFetchTime > 5000) {
+        if (timeoutId) window.clearTimeout(timeoutId);
+        checkActiveSignal();
       }
     };
 
     checkActiveSignal();
-    const interval = setInterval(checkActiveSignal, 2500);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       isMounted = false;
-      clearInterval(interval);
+      if (timeoutId) window.clearTimeout(timeoutId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
 

@@ -20,12 +20,14 @@ import { addHistoryRecord, updateHistoryRecord } from '../lib/db';
 import { networkStatus } from '../lib/networkStatus';
 import { TransferRateChart } from '../components/TransferRateChart';
 import { useHotspot } from '../context/HotspotContext';
+import { useIdleTimer } from '../context/IdleTimerContext';
 
 import { motion, AnimatePresence } from 'motion/react';
 
 export function Send() {
   const location = useLocation();
   const { isHotspotActive, hotspotRoomId, hotspotKey, hotspotSsid, directUrl, startHotspot, stopHotspot, setPeerConnectedStatus } = useHotspot();
+  const { idleLimitSeconds, remainingSeconds: globalIdleCountdown, isTransferring: globalIsTransferring, registerPeer, unregisterPeer, updateTick } = useIdleTimer();
   const [roomId, setRoomId] = useState<string>('');
   const [encryptionKey, setEncryptionKey] = useState<string>('');
   const [peerConnected, setPeerConnected] = useState(false);
@@ -122,8 +124,13 @@ export function Send() {
   const activeOrCompletedFiles = useMemo(() => files.filter(f => f.status !== 'pending'), [files]);
 
   const setupDataChannel = (peer: PeerConnection, channel: any, key?: string) => {
+    const isHeartbeatType = (type?: string) =>
+      type === 'ping' || type === 'pong' || type === 'battery-status' || type === 'disconnect';
+
     const sendMessage = async (message: any) => {
-      peer.resetActivity();
+      if (!isHeartbeatType(message?.type)) {
+        peer.resetActivity();
+      }
       
       if (channel.readyState !== 'open') {
         await new Promise((resolve, reject) => {
@@ -155,7 +162,6 @@ export function Send() {
     peer.sendMessage = sendMessage;
 
     channel.onmessage = async (event) => {
-      peer.resetActivity();
       if (typeof event.data === 'string') {
         try {
           let data = JSON.parse(event.data);
@@ -196,6 +202,22 @@ export function Send() {
             return;
           }
 
+          if (data.type === 'disconnect') {
+            if (data.reason === 'inactivity') {
+              peer.close();
+              unregisterPeer(peer);
+              setPeerConnected(false);
+              setStatus('error');
+              toast.error('Session disconnected due to inactivity.', { id: 'idle-disconnect' });
+              return;
+            }
+            handleManualDisconnect();
+            return;
+          }
+
+          // Only real file/control messages reset the idle timer
+          peer.resetActivity();
+
           if (data.type === 'cancel') {
             const sender = sendersRef.current.get(data.fileId);
             if (sender) {
@@ -215,8 +237,6 @@ export function Send() {
           } else if (data.type === 'resume') {
             sendersRef.current.get(data.fileId)?.resume();
             setFiles(prev => prev.map(f => f.id === data.fileId ? { ...f, status: 'transferring' } : f));
-          } else if (data.type === 'disconnect') {
-            handleManualDisconnect();
           }
         } catch (e) {
           console.error("Error parsing message", e);
@@ -315,9 +335,11 @@ export function Send() {
       peer.onInactivityTick = (remaining, transferring) => {
         setIdleCountdown(remaining);
         setIsTransferringActive(transferring);
+        updateTick(remaining, transferring);
       };
 
       peer.onPeerLeft = () => {
+        unregisterPeer(peer);
         setPeerConnected(false);
         setSignalQuality(null);
         setStatus('waiting');
@@ -335,6 +357,7 @@ export function Send() {
           setPeerConnected(true);
           setStatus('connected');
           setSignalQuality(peer.getSignalQuality());
+          registerPeer(peer, 'sender', () => handleManualDisconnect());
           toast.success('Receiver connected!', { id: 'peer-connected' });
           
           // Setup message listener for the data channel
@@ -342,11 +365,13 @@ export function Send() {
             setupDataChannel(peer, peer.dataChannel as any, activeKey);
           }
         } else if (state === 'disconnected') {
+          unregisterPeer(peer);
           setPeerConnected(false);
           setSignalQuality(null);
           setStatus('waiting');
           setConnectionDetail('Waiting for receiver...');
         } else if (state === 'failed' || state === 'closed') {
+          unregisterPeer(peer);
           setPeerConnected(false);
           setSignalQuality(null);
           setStatus('error');
@@ -361,10 +386,11 @@ export function Send() {
       };
 
       peer.onDisconnect = (reason) => {
+        unregisterPeer(peer);
         setPeerConnected(false);
         setStatus('error');
         if (reason === 'inactivity') {
-          toast.error('Disconnected due to 1 minute of inactivity.');
+          toast.error('Session disconnected due to inactivity.', { id: 'idle-disconnect' });
         } else {
           toast.error('Session disconnected.');
         }
@@ -376,6 +402,7 @@ export function Send() {
     return () => {
       cancelled = true;
       if (peerRef.current) {
+        unregisterPeer(peerRef.current);
         peerRef.current.close();
         peerRef.current = null;
       }
@@ -665,6 +692,7 @@ export function Send() {
       // Try to notify the other peer before closing
       peerRef.current.sendMessage?.({ type: 'disconnect' }).catch(() => {});
       setTimeout(() => {
+        unregisterPeer(peerRef.current);
         peerRef.current?.close();
         setPeerConnected(false);
         setStatus('waiting');
@@ -674,28 +702,6 @@ export function Send() {
       }, 200); // Slightly longer delay to ensure message is sent
     }
   };
-
-
-  // Reset activity on user interaction
-  useEffect(() => {
-    const handleUserActivity = () => {
-      if (peerConnected) {
-        peerRef.current?.resetActivity();
-      }
-    };
-
-    window.addEventListener('mousemove', handleUserActivity);
-    window.addEventListener('keydown', handleUserActivity);
-    window.addEventListener('click', handleUserActivity);
-    window.addEventListener('touchstart', handleUserActivity);
-
-    return () => {
-      window.removeEventListener('mousemove', handleUserActivity);
-      window.removeEventListener('keydown', handleUserActivity);
-      window.removeEventListener('click', handleUserActivity);
-      window.removeEventListener('touchstart', handleUserActivity);
-    };
-  }, [peerConnected]);
 
   return (
     <motion.div 
@@ -990,9 +996,11 @@ export function Send() {
               <div className="flex items-center space-x-2 text-xs font-medium text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/40 px-3.5 py-1.5 rounded-xl border border-gray-200/50 dark:border-gray-700/50">
                 <Clock className="w-3.5 h-3.5 text-blue-500" />
                 <span>
-                  {isTransferringActive
+                  {globalIsTransferring || isTransferringActive
                     ? 'Transferring files (Active)'
-                    : `Auto-disconnect if idle: ${idleCountdown}s`}
+                    : idleLimitSeconds <= 0
+                    ? 'Auto-disconnect: Off'
+                    : `Auto-disconnect if idle: ${globalIdleCountdown}s`}
                 </span>
               </div>
             )}

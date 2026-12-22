@@ -291,7 +291,8 @@ async function startServer() {
   app.post("/api/hotspot/broadcast", (req, res) => {
     const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const ip = String(rawIp).split(',')[0].trim().slice(0, 64);
-    if (!checkRateLimit(ip, 20, 60000)) {
+    if (!checkRateLimit(ip, 60, 60000)) {
+      res.setHeader("Retry-After", "30");
       return res.status(429).json({ error: "Too many requests. Please slow down." });
     }
 
@@ -333,7 +334,8 @@ async function startServer() {
   app.post("/api/hotspot/stop", (req, res) => {
     const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const ip = String(rawIp).split(',')[0].trim().slice(0, 64);
-    if (!checkRateLimit(ip, 20, 60000)) {
+    if (!checkRateLimit(ip, 60, 60000)) {
+      res.setHeader("Retry-After", "30");
       return res.status(429).json({ error: "Too many requests. Please slow down." });
     }
 
@@ -356,7 +358,8 @@ async function startServer() {
   app.post("/api/mark-installed", (req, res) => {
     const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const ip = String(rawIp).split(',')[0].trim().slice(0, 64);
-    if (!checkRateLimit(ip, 30, 60000)) {
+    if (!checkRateLimit(ip, 60, 60000)) {
+      res.setHeader("Retry-After", "30");
       return res.status(429).json({ error: "Too many requests. Please slow down." });
     }
 
