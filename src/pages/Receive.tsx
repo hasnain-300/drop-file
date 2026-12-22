@@ -1009,6 +1009,7 @@ export function Receive() {
                           variant="compact"
                         />
                         <PeerBatteryIndicator
+                          className="mt-px"
                           localBattery={localBattery}
                           remoteBattery={remoteBattery}
                           isTransferring={isTransferringActive}
