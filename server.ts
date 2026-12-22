@@ -9,33 +9,108 @@ async function startServer() {
   const server = http.createServer(app);
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
+  // Enable reverse-proxy trust for accurate client IP resolution on Render, Railway, Fly.io, Cloud Run
+  app.set("trust proxy", 1);
+
   // Security Hardening: Disable x-powered-by banner
   app.disable("x-powered-by");
 
-  // Security Hardening: Standard HTTP Security Headers
+  // Security Hardening: Production HTTP Security Headers & CSP
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("X-XSS-Protection", "1; mode=block");
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    res.setHeader("Permissions-Policy", "camera=(self), microphone=(), geolocation=()");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: https: stun: turn:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self';"
+    );
     next();
   });
 
-  // WebSocket Server for Signaling with payload limits
+  // Limit body parser size to 1MB to guard against payload DoS
+  app.use(express.json({ limit: "1mb" }));
+
+  // In-memory sliding-window rate limiter for sensitive API routes
+  const ipRateMap = new Map<string, { count: number; resetTime: number }>();
+  function checkRateLimit(ip: string, limit = 60, windowMs = 60000): boolean {
+    const now = Date.now();
+    const entry = ipRateMap.get(ip);
+    if (!entry || now > entry.resetTime) {
+      ipRateMap.set(ip, { count: 1, resetTime: now + windowMs });
+      return true;
+    }
+    if (entry.count >= limit) {
+      return false;
+    }
+    entry.count++;
+    return true;
+  }
+
+  // Periodic rate-limiter cleanup every 5 minutes
+  const rateLimitCleanupInterval = setInterval(() => {
+    const now = Date.now();
+    for (const [ip, data] of ipRateMap.entries()) {
+      if (now > data.resetTime) ipRateMap.delete(ip);
+    }
+  }, 300000);
+
+  // Per-IP WebSocket connection throttle to prevent socket exhaustion attacks
+  const ipConnections = new Map<string, number>();
+  const MAX_CONNECTIONS_PER_IP = 15;
+
+  // WebSocket Server for Signaling with frame limits
   const wss = new WebSocketServer({ 
     server,
-    maxPayload: 8 * 1024 * 1024 // 8MB maximum frame size to guard against memory exhaustion
+    maxPayload: 8 * 1024 * 1024 // 8MB maximum frame size
+  });
+
+  // Dead connection pruning heartbeat every 30 seconds
+  const heartbeatInterval = setInterval(() => {
+    wss.clients.forEach((client: any) => {
+      if (client.isAlive === false) {
+        return client.terminate();
+      }
+      client.isAlive = false;
+      client.ping();
+    });
+  }, 30000);
+
+  wss.on("close", () => {
+    clearInterval(heartbeatInterval);
+    clearInterval(rateLimitCleanupInterval);
   });
 
   const rooms = new Map<string, Set<WebSocket>>();
 
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws: any, req) => {
+    // Track connection health
+    ws.isAlive = true;
+    ws.on("pong", () => {
+      ws.isAlive = true;
+    });
+
+    const rawIp = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown";
+    const clientIp = String(rawIp).split(",")[0].trim().slice(0, 64);
+
+    const currentIpCount = ipConnections.get(clientIp) || 0;
+    if (currentIpCount >= MAX_CONNECTIONS_PER_IP) {
+      try {
+        ws.send(JSON.stringify({ type: "error", message: "Too many connections from your IP address." }));
+        ws.close(1008, "Connection limit exceeded");
+      } catch (e) {}
+      return;
+    }
+    ipConnections.set(clientIp, currentIpCount + 1);
+
     let currentRoom: string | null = null;
 
-    ws.on("message", (message, isBinary) => {
-      // 1. Relay binary data directly (e.g., file chunks during fallback relay)
+    ws.on("message", (message: any, isBinary: boolean) => {
+      // 1. Relay binary data directly (only if client is an authenticated member of currentRoom)
       if (isBinary) {
-        if (currentRoom && rooms.has(currentRoom)) {
+        if (currentRoom && rooms.has(currentRoom) && rooms.get(currentRoom)!.has(ws)) {
           rooms.get(currentRoom)!.forEach((client) => {
             if (client !== ws && client.readyState === WebSocket.OPEN) {
               client.send(message, { binary: true });
@@ -97,25 +172,27 @@ async function startServer() {
         } else if (type === "ws-ping") {
           ws.send(JSON.stringify({ type: "ws-pong" }));
         } else if (type === "signal") {
-          // Broadcast WebRTC signaling (offer/answer/ice)
-          const targetRoom = cleanRoom || currentRoom;
-          if (targetRoom && rooms.has(targetRoom)) {
-            rooms.get(targetRoom)!.forEach((client) => {
-              if (client !== ws && client.readyState === WebSocket.OPEN) {
-                client.send(JSON.stringify({ type: "signal", payload }));
-              }
-            });
+          // Strictly verify client has joined this room to prevent spoofing
+          if (!currentRoom || !rooms.has(currentRoom) || !rooms.get(currentRoom)!.has(ws)) {
+            ws.send(JSON.stringify({ type: "error", message: "Unauthorized: You must join the room before sending signals." }));
+            return;
           }
+          rooms.get(currentRoom)!.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              client.send(JSON.stringify({ type: "signal", payload }));
+            }
+          });
         } else if (type === "relay-data") {
-          // High-speed relay for application data, control messages, and file metadata
-          const targetRoom = cleanRoom || currentRoom;
-          if (targetRoom && rooms.has(targetRoom)) {
-            rooms.get(targetRoom)!.forEach((client) => {
-              if (client !== ws && client.readyState === WebSocket.OPEN) {
-                client.send(JSON.stringify({ type: "relay-data", payload }));
-              }
-            });
+          // Strictly verify client has joined this room to prevent relay hijacking
+          if (!currentRoom || !rooms.has(currentRoom) || !rooms.get(currentRoom)!.has(ws)) {
+            ws.send(JSON.stringify({ type: "error", message: "Unauthorized: You must join the room before relaying data." }));
+            return;
           }
+          rooms.get(currentRoom)!.forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              client.send(JSON.stringify({ type: "relay-data", payload }));
+            }
+          });
         } else if (type === "leave") {
           if (currentRoom && rooms.has(currentRoom)) {
             const roomClients = rooms.get(currentRoom)!;
@@ -138,6 +215,13 @@ async function startServer() {
     });
 
     ws.on("close", () => {
+      const count = ipConnections.get(clientIp) || 1;
+      if (count <= 1) {
+        ipConnections.delete(clientIp);
+      } else {
+        ipConnections.set(clientIp, count - 1);
+      }
+
       if (currentRoom && rooms.has(currentRoom)) {
         const roomClients = rooms.get(currentRoom)!;
         roomClients.delete(ws);
@@ -154,8 +238,6 @@ async function startServer() {
     });
   });
 
-  app.use(express.json());
-
   const installedIps = new Set<string>();
 
   interface HotspotSignal {
@@ -166,7 +248,7 @@ async function startServer() {
   }
   let activeHotspotSignal: HotspotSignal | null = null;
 
-  // API routes FIRST
+  // API routes with rate limiting and strict validation
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
   });
@@ -180,6 +262,12 @@ async function startServer() {
   });
 
   app.post("/api/hotspot/broadcast", (req, res) => {
+    const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+    const ip = String(rawIp).split(',')[0].trim().slice(0, 64);
+    if (!checkRateLimit(ip, 20, 60000)) {
+      return res.status(429).json({ error: "Too many requests. Please slow down." });
+    }
+
     const { roomId, ssid, senderDeviceId } = req.body || {};
     const cleanRoomId = typeof roomId === "string" ? roomId.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
     if (!cleanRoomId) {
@@ -216,6 +304,12 @@ async function startServer() {
   });
 
   app.post("/api/hotspot/stop", (req, res) => {
+    const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+    const ip = String(rawIp).split(',')[0].trim().slice(0, 64);
+    if (!checkRateLimit(ip, 20, 60000)) {
+      return res.status(429).json({ error: "Too many requests. Please slow down." });
+    }
+
     activeHotspotSignal = null;
     const stopMsg = JSON.stringify({ type: "hotspot-signal-stopped" });
     wss.clients.forEach((client) => {
@@ -235,6 +329,10 @@ async function startServer() {
   app.post("/api/mark-installed", (req, res) => {
     const rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
     const ip = String(rawIp).split(',')[0].trim().slice(0, 64);
+    if (!checkRateLimit(ip, 30, 60000)) {
+      return res.status(429).json({ error: "Too many requests. Please slow down." });
+    }
+
     if (ip) {
       // Memory protection: limit set size to 1,000 entries
       if (installedIps.size >= 1000) {

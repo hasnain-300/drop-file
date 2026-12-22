@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: fast-share
+    runtime: docker
+    plan: free
+    region: singapore
+    envVars:
+      - key: PORT
+        value: 3000
+      - key: NODE_ENV
+        value: production

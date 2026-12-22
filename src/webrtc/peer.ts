@@ -181,7 +181,20 @@ export class PeerConnection {
     this.isManualMode = isManualMode;
     this.dataChannel = new VirtualDataChannel(roomId);
 
+    const customTurnUrl = import.meta.env.VITE_TURN_SERVER_URL;
+    const customTurnUser = import.meta.env.VITE_TURN_USERNAME;
+    const customTurnCred = import.meta.env.VITE_TURN_CREDENTIAL;
+
     const iceServers: RTCIceServer[] = [
+      ...(customTurnUrl
+        ? [
+            {
+              urls: (customTurnUrl as string).split(",").map((u: string) => u.trim()),
+              ...(customTurnUser ? { username: customTurnUser as string } : {}),
+              ...(customTurnCred ? { credential: customTurnCred as string } : {})
+            }
+          ]
+        : []),
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
       { urls: "stun:stun2.l.google.com:19302" },
@@ -191,7 +204,7 @@ export class PeerConnection {
       { urls: "stun:stun.services.mozilla.com" },
       { urls: "stun:stun.nextcloud.com:443" },
       { urls: "stun:stun.syncthing.net:3478" },
-      // Open Relay Project TURN servers (UDP and TCP on ports 80/443 for mobile networks)
+      // Open Relay Project public fallback TURN servers
       {
         urls: [
           "turn:openrelay.metered.ca:80",
