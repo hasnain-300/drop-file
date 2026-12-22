@@ -1,10 +1,10 @@
-FROM oven/bun:1.2-alpine
+FROM oven/bun:alpine
 
 WORKDIR /app
 
-# Install dependencies
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
+# Install dependencies (supports modern bun.lock v2 without frozen mismatch)
+COPY package.json bun.lock* ./
+RUN bun install
 
 # Copy project source code
 COPY . .
